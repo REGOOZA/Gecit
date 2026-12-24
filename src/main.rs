@@ -22,6 +22,7 @@ fn main() {
         if !args.iter().any(|a| a == "--tepsi") { ui::show_existing(); }
         return;
     }
+    install::follow_language();
     log::init(Some(win::data_dir().join("gunluk.txt")), false);
     win::cleanup(); // önceki çalışma yarıda kesildiyse
     let guard = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["--bekci", &std::process::id().to_string()]).spawn());

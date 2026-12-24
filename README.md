@@ -1,10 +1,14 @@
 # Geçit
 
+**Türkçe** | [English](README.en.md)
+
 Discord, Roblox ve Türkiye'de engelli diğer siteleri açan küçük Windows uygulaması. Sürücü kurmaz, reklam içermez, tek dosyadır.
 
 **[⬇ Geçit'i indir (Gecit.exe)](https://github.com/REGOOZA/Gecit/releases/latest/download/Gecit.exe)**
 
 <img src="docs/gecit.png" width="300" alt="Geçit ana ekranı: açık, Discord ve Roblox çalışıyor">
+
+Uygulama Windows'un diline uyar: Türkçede **Geçit**, diğer dillerde **Gate** adıyla İngilizce açılır.
 
 ## Kurulum
 1. Yukarıdan `Gecit.exe` dosyasını indir ve aç.
@@ -52,6 +56,6 @@ Bulunan engelli siteler `%APPDATA%\Gecit\bulunan.txt` dosyasında saklanır. Gü
 ## Kaynaktan derleme
 Rust 1.88+ ve Windows SDK gerekir: `cargo build --release` → `target\release\Gecit.exe`. Testler: `cargo test`.
 
-Komutlar: `--kur`, `--kaldir`, `--tepsi` (gizli başlat), `--kapat`, `--temizle` (kalan ağ ayarlarını sil).
+Komutlar: `--kur`, `--kaldir`, `--tepsi` (gizli başlat), `--kapat`, `--temizle` (kalan ağ ayarlarını sil). Öteki dili denemek için `GECIT_DIL=en` ya da `GECIT_DIL=tr` ortam değişkenini ver.
 
 Yayımlanan `Gecit.exe`, [GitHub Actions](.github/workflows/yayimla.yml) tarafından bu kaynak koddan derlenir; SHA-256 özeti sürüm sayfasındadır.

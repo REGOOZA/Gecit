@@ -87,7 +87,7 @@ pub fn refresh_dns() {
         if let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) {
             if let Ok(svc) = OpenServiceW(scm, w!("Dnscache"), SERVICE_PAUSE_CONTINUE) {
                 let mut st = SERVICE_STATUS::default();
-                if let Err(e) = ControlService(svc, SERVICE_CONTROL_PARAMCHANGE, &mut st) { crate::log!("DNS istemcisi uyarılamadı: {}", e.message()); }
+                if let Err(e) = ControlService(svc, SERVICE_CONTROL_PARAMCHANGE, &mut st) { crate::tlog!("DNS istemcisi uyarılamadı: {}", "couldn't notify the DNS client: {}", e.message()); }
                 let _ = CloseServiceHandle(svc);
             }
             let _ = CloseServiceHandle(scm);
@@ -140,7 +140,7 @@ pub fn autostart_enabled() -> bool { schtasks(&["/Query", "/TN", TASK]) }
 pub fn pause_autostart() { schtasks(&["/Change", "/TN", TASK, "/DISABLE"]); }
 /// 7/24 görevi: oturum açılınca yönetici onayı sormadan başlar, kapanırsa bir dakika içinde yeniden açılır.
 pub fn set_autostart(on: bool) -> std::result::Result<(), String> {
-    if !on { return if schtasks(&["/Delete", "/TN", TASK, "/F"]) { Ok(()) } else { Err("7/24 çalışma kaldırılamadı".into()) }; }
+    if !on { return if schtasks(&["/Delete", "/TN", TASK, "/F"]) { Ok(()) } else { Err(crate::t!("7/24 çalışma kaldırılamadı", "Couldn't remove 24/7 mode").into()) }; }
     set_autostart_for(&std::env::current_exe().map_err(|e| e.to_string())?)
 }
 pub fn set_autostart_for(exe: &std::path::Path) -> std::result::Result<(), String> {
@@ -155,7 +155,7 @@ pub fn set_autostart_for(exe: &std::path::Path) -> std::result::Result<(), Strin
 <Principals><Principal id="A"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
 <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
 <Actions Context="A"><Exec><Command>{exe}</Command><Arguments>--tepsi</Arguments></Exec></Actions></Task>"#);
-    if create_task(TASK, &xml) { Ok(()) } else { Err("7/24 çalışma kurulamadı".into()) }
+    if create_task(TASK, &xml) { Ok(()) } else { Err(crate::t!("7/24 çalışma kurulamadı", "Couldn't set up 24/7 mode").into()) }
 }
 fn create_task(name: &str, xml: &str) -> bool {
     let path = data_dir().join("gorev.xml");
@@ -227,7 +227,7 @@ const UNINSTALL: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninsta
 pub fn register_app(exe: &std::path::Path, size_kb: u32) -> Result<()> {
     let k = create(HKEY_LOCAL_MACHINE, UNINSTALL, REG_OPTION_NON_VOLATILE)?;
     let exe = exe.display();
-    let text = [("DisplayName", "Geçit".to_string()), ("DisplayVersion", env!("CARGO_PKG_VERSION").into()), ("Publisher", "REGOOZA".into()),
+    let text = [("DisplayName", crate::t!("Geçit", "Gate").to_string()), ("DisplayVersion", env!("CARGO_PKG_VERSION").into()), ("Publisher", "REGOOZA".into()),
         ("DisplayIcon", format!("{exe}")), ("UninstallString", format!("\"{exe}\" --kaldir")), ("QuietUninstallString", format!("\"{exe}\" --kaldir --sessiz")),
         ("URLInfoAbout", "https://github.com/REGOOZA/Gecit".into())];
     unsafe {

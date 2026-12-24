@@ -40,7 +40,7 @@ impl Config {
         s
     }
     pub fn load(p: &Path) -> Self { Self::parse(&std::fs::read_to_string(p).unwrap_or_default()) }
-    pub fn save(&self, p: &Path) { if let Err(e) = std::fs::write(p, self.render()) { crate::log!("ayarlar kaydedilemedi: {e}"); } }
+    pub fn save(&self, p: &Path) { if let Err(e) = std::fs::write(p, self.render()) { crate::tlog!("ayarlar kaydedilemedi: {e}", "couldn't save settings: {e}"); } }
     pub fn matcher(&self) -> Matcher { Matcher::new(self.discord, self.roblox, &self.extra).with(self.everything, &self.exclude) }
 }
 

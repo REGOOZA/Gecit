@@ -1,4 +1,4 @@
-//! Bir sitenin engelli olup olmadığını anlar. "Tüm bilgisayar" modu ve Test sayfası kullanır.
+//! Bir sitenin engelli olup olmadığını anlar. crate::t!("Tüm bilgisayar", "Whole computer") modu ve Test sayfası kullanır.
 //!
 //! İki tür engel var. Bazı sitelerde operatörün DNS'i gerçek adres yerine uyarı sayfasını verir.
 //! Bazılarında DNS doğrudur ama bağlantı site adı görülünce kesilir; bunu yalnızca denemek gösterir.
@@ -72,7 +72,7 @@ impl Detector {
             let (a, b) = (patient("discord.com")?, patient("www.roblox.com")?);
             Some(a.into_iter().filter(|ip| b.contains(ip)).collect::<Vec<_>>())
         }).unwrap_or_default();
-        crate::log!("operatör DNS {isp:?}, uyarı sayfası {pages:?}");
+        crate::tlog!("operatör DNS {isp:?}, uyarı sayfası {pages:?}", "ISP DNS {isp:?}, block page {pages:?}");
         let mut n = self.net.lock().unwrap();
         let pages_empty = pages.is_empty();
         n.block_pages = pages;
@@ -84,6 +84,10 @@ impl Detector {
         self.verdicts.lock().unwrap().retain(|_, v| v.0);
         *self.net.lock().unwrap() = Network::default();
         self.calibrate();
+    }
+    pub fn is_block_page(&self, reply: &[u8]) -> bool {
+        let net = self.net.lock().unwrap();
+        dns::parse_answer(reply).is_some_and(|a| a.1.iter().any(|ip| *ip == BTK || net.block_pages.contains(ip)))
     }
     pub fn system_dns(&self) -> Vec<Ipv4Addr> { let n = self.net.lock().unwrap(); n.current.iter().chain(&n.isp).copied().collect() }
 
@@ -115,7 +119,7 @@ impl Detector {
             let old = v.insert(key.into(), (blocked, Instant::now() + Duration::from_secs(secs))).is_some_and(|o| o.0);
             if old == blocked { return; }
         }
-        if blocked { crate::log!("{key}: engelli bulundu, geçide alındı"); }
+        if blocked { crate::tlog!("{key}: engelli bulundu, geçide alındı", "{key}: found to be blocked, now going through Gate"); }
         if let Some(f) = self.file.get() { let _ = std::fs::write(f, self.found().join("\n")); }
     }
     pub fn found(&self) -> Vec<String> {

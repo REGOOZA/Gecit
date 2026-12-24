@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinSock::{POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll};
 
 pub const DNS_IP: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 53);
+/// Geliştirme kopyası kurulu geçitle çakışmasın.
+pub const DEV_DNS_IP: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 54);
 const PORTS: [u16; 2] = [443, 80];
 const ALT_PORTS: [u16; 5] = [2053, 2083, 2087, 2096, 8443];
 const GENERAL_IPS: u8 = 100;
@@ -58,6 +60,7 @@ pub struct Shared {
     pub net_changes: AtomicU64,
     /// Yerel adresler kayboldu, motor baştan kurulmalı.
     pub needs_restart: AtomicBool,
+    offline: AtomicBool,
     system: bool,
     pool: Mutex<Pool>,
     learned: Mutex<HashMap<(String, Kind), Strategy>>,
@@ -91,12 +94,12 @@ impl Shared {
         (order, learned.is_some())
     }
     pub fn learn(&self, host: &str, kind: Kind, s: Strategy) {
-        if self.learned.lock().unwrap().insert((host.into(), kind), s) != Some(s) { crate::log!("{host}: açıldı ({}, {kind:?})", s.name()); }
+        if self.learned.lock().unwrap().insert((host.into(), kind), s) != Some(s) { crate::tlog!("{host}: açıldı ({}, {kind:?})", "{host}: opened ({}, {kind:?})", s.name()); }
         if s != Strategy::Direct { self.best.lock().unwrap().insert(kind, s); }
     }
     /// Sunucudan cevap geldi ama bağlantı el sıkışma bitmeden kesildi.
     pub fn unlearn(&self, host: &str, kind: Kind, s: Strategy) {
-        crate::log!("{host}: {} yarıda kesildi ({kind:?}), sıradaki yöntem denenecek", s.name());
+        crate::tlog!("{host}: {} yarıda kesildi ({kind:?}), sıradaki yöntem denenecek", "{host}: {} was cut off ({kind:?}), the next method will be tried", s.name());
         let mut broken = self.broken.lock().unwrap();
         broken.insert((host.into(), kind, s));
         // Hepsi elendiyse sorun yöntemde değildir (zayıf hat olabilir): baştan başla.
@@ -105,6 +108,8 @@ impl Shared {
         let mut best = self.best.lock().unwrap();
         if best.get(&kind) == Some(&s) { best.remove(&kind); }
     }
+    /// İnternet hiç yanıt vermiyor; sorun geçitte değil, bağlantıda.
+    pub fn line_down(&self) -> bool { self.offline.load(Ordering::Relaxed) || self.resolver.silent_for().is_some() }
     fn close_connections(&self) {
         for (a, b) in self.conns.lock().unwrap().values() { let _ = a.shutdown(Shutdown::Both); let _ = b.shutdown(Shutdown::Both); }
     }
@@ -150,6 +155,17 @@ fn bind_retry(ip: Ipv4Addr, port: u16) -> std::io::Result<TcpListener> {
     }
 }
 
+/// Az önce kapanan geçidin portu bir an daha dolu görünebilir.
+fn patient<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        match bind() {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+            r => return r,
+        }
+    }
+}
+
 impl Engine {
     /// `system` kapalıyken Windows ayarlarına dokunmaz (geliştirme testi için).
     pub fn start(matcher: Matcher, provider: usize, system: bool) -> Result<Engine, String> {
@@ -162,7 +178,7 @@ impl Engine {
             let list: Vec<Ipv4Addr> = (1..=count).map(|i| Ipv4Addr::new(192, 0, 2, i)).collect();
             match win::add_addresses(&list) {
                 Ok(()) => addresses = list,
-                Err(e) => { crate::log!("yerel adres eklenemedi ({e}), 127.77.1.x kullanılıyor"); win::remove_addresses(&list); }
+                Err(e) => { crate::tlog!("yerel adres eklenemedi ({e}), 127.77.1.x kullanılıyor", "couldn't add local addresses ({e}), using 127.77.1.x"); win::remove_addresses(&list); }
             }
         }
         let ips = if addresses.is_empty() { (1..=count).map(|i| Ipv4Addr::new(127, 77, 1, i)).collect() } else { addresses.clone() };
@@ -174,16 +190,18 @@ impl Engine {
             for port in PORTS.iter().chain(if alt.contains(ip) { &ALT_PORTS[..] } else { &[] }) {
                 match bind_retry(*ip, *port).and_then(|l| l.set_nonblocking(true).map(|_| l)) {
                     Ok(l) => listeners.push(l),
-                    Err(e) if *port == 443 => return Err(undo(format!("443 numaralı port başka bir programda ({e})"))),
-                    Err(e) => crate::log!("{ip}:{port} açılamadı: {e}"),
+                    Err(e) if *port == 443 => { crate::tlog!("443 portu açılamadı: {e}", "couldn't open port 443: {e}"); return Err(undo(crate::t!("443 numaralı port başka bir programda", "Port 443 is used by another program").into())) }
+                    Err(e) => crate::tlog!("{ip}:{port} açılamadı: {e}", "couldn't open {ip}:{port}: {e}"),
                 }
             }
         }
-        let sock = UdpSocket::bind((DNS_IP, 53)).map_err(|e| undo(format!("DNS portu açılamadı ({e})")))?;
-        let tcp = TcpListener::bind((DNS_IP, 53)).map_err(|e| undo(format!("DNS portu açılamadı ({e})")))?;
-        let resolver = Resolver::new(provider).map_err(|e| undo(format!("DNS istemcisi açılamadı ({e})")))?;
+        let dns_ip = if system { DNS_IP } else { DEV_DNS_IP };
+        let busy = |e: std::io::Error| { crate::tlog!("DNS portu açılamadı: {e}", "couldn't open the DNS port: {e}"); undo(crate::t!("DNS portu meşgul", "The DNS port is busy").into()) };
+        let sock = patient(|| UdpSocket::bind((dns_ip, 53))).map_err(busy)?;
+        let tcp = patient(|| TcpListener::bind((dns_ip, 53))).map_err(busy)?;
+        let resolver = Resolver::new(provider).map_err(|e| undo(crate::tf!("DNS istemcisi açılamadı ({e})", "Couldn't start the DNS client ({e})")))?;
         let shared = Arc::new(Shared {
-            matcher: RwLock::new(matcher.clone()), events: Mutex::default(), resolver: Arc::new(resolver), detector: Arc::default(), bytes: AtomicU64::new(0), stop: AtomicBool::new(false), net_changes: AtomicU64::new(0), needs_restart: AtomicBool::new(false), system,
+            matcher: RwLock::new(matcher.clone()), events: Mutex::default(), resolver: Arc::new(resolver), detector: Arc::default(), bytes: AtomicU64::new(0), stop: AtomicBool::new(false), net_changes: AtomicU64::new(0), needs_restart: AtomicBool::new(false), offline: AtomicBool::new(false), system,
             pool: Mutex::new(Pool { general: general.to_vec(), alt: alt.to_vec(), by_host: HashMap::new() }),
             learned: Mutex::default(), broken: Mutex::default(), best: Mutex::default(), conns: Mutex::default(), next_id: AtomicU64::new(0),
         });
@@ -193,15 +211,15 @@ impl Engine {
         let mut engine = Engine { shared, threads, addresses, system };
         if system && let Err(e) = win::set_dns_rules(&matcher.rule_names(), DNS_IP) {
             engine.stop();
-            return Err(format!("DNS kuralı yazılamadı ({e})"));
+            return Err(crate::tf!("DNS kuralı yazılamadı ({e})", "Couldn't write the DNS rule ({e})"));
         }
-        crate::log!("geçit açık, {}", if matcher.everything() { "tüm bilgisayar".into() } else { format!("{} alan adı", matcher.len()) });
+        crate::tlog!("geçit açık, {}", "gate is on, {}", if matcher.everything() { crate::t!("tüm bilgisayar", "whole computer").into() } else { crate::tf!("{} alan adı", "domains: {}", matcher.len()) });
         Ok(engine)
     }
 
     pub fn update(&self, m: Matcher) -> Result<(), String> {
         *self.shared.matcher.write().unwrap() = m.clone();
-        if self.system { win::set_dns_rules(&m.rule_names(), DNS_IP).map_err(|e| format!("DNS kuralı yazılamadı ({e})"))?; }
+        if self.system { win::set_dns_rules(&m.rule_names(), DNS_IP).map_err(|e| crate::tf!("DNS kuralı yazılamadı ({e})", "Couldn't write the DNS rule ({e})"))?; }
         Ok(())
     }
 
@@ -213,7 +231,7 @@ impl Engine {
         for t in self.threads.drain(..) { let _ = t.join(); }
         if self.system { win::remove_dns_rules(); } // izleyici tam o sırada yeniden yazmış olabilir
         win::remove_addresses(&self.addresses);
-        crate::log!("geçit kapandı");
+        crate::tlog!("geçit kapandı", "gate is off");
     }
 }
 impl Drop for Engine { fn drop(&mut self) { self.stop(); } }
@@ -251,16 +269,17 @@ fn watch_network(sh: Arc<Shared>) {
         tick = Instant::now();
         if sh.system {
             if !sh.matcher.read().unwrap().rule_names().is_empty() && !win::dns_rules_ok() && !sh.stop.load(Ordering::SeqCst) {
-                crate::log!("DNS kuralı silinmiş, yeniden yazılıyor");
+                crate::tlog!("DNS kuralı silinmiş, yeniden yazılıyor", "the DNS rule was removed, writing it again");
                 let names = sh.matcher.read().unwrap().rule_names();
-                if let Err(e) = win::set_dns_rules(&names, DNS_IP) { crate::log!("DNS kuralı yazılamadı: {}", e.message()); }
+                if let Err(e) = win::set_dns_rules(&names, DNS_IP) { crate::tlog!("DNS kuralı yazılamadı: {}", "couldn't write the DNS rule: {}", e.message()); }
             }
-            if UdpSocket::bind((probe_ip, 0)).is_err() && !sh.needs_restart.swap(true, Ordering::SeqCst) { crate::log!("yerel adresler silinmiş, geçit yeniden kurulacak"); }
+            if UdpSocket::bind((probe_ip, 0)).is_err() && !sh.needs_restart.swap(true, Ordering::SeqCst) { crate::tlog!("yerel adresler silinmiş, geçit yeniden kurulacak", "local addresses were removed, gate will be set up again"); }
         }
-        let Some(now) = now_net() else { if !offline { crate::log!("internet bağlantısı yok"); } offline = true; continue };
+        let Some(now) = now_net() else { if !offline { crate::tlog!("internet bağlantısı yok", "no internet connection"); } offline = true; sh.offline.store(true, Ordering::Relaxed); continue };
+        sh.offline.store(false, Ordering::Relaxed);
         match compare(&last, &now, offline, gap > Duration::from_secs(10)) {
-            Change::New => { crate::log!("ağ değişti ya da bilgisayar uyandı, bağlantılar yenileniyor"); sh.network_changed(); calibrated = Instant::now(); }
-            Change::Back => { crate::log!("internet geri geldi"); sh.resolver.reconnect(false); }
+            Change::New => { crate::tlog!("ağ değişti ya da bilgisayar uyandı, bağlantılar yenileniyor", "the network changed or the computer woke up, renewing connections"); sh.network_changed(); calibrated = Instant::now(); }
+            Change::Back => { crate::tlog!("internet geri geldi", "internet is back"); sh.resolver.reconnect(false); }
             Change::None => {}
         }
         if last.is_none() { sh.net_changes.fetch_add(1, Ordering::SeqCst); }

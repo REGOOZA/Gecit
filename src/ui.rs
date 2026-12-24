@@ -76,16 +76,16 @@ fn check_discord(h: &Http) -> Health {
     match h.get("discord.com", "/api/v10/gateway", None) {
         Ok((200, b)) if b.windows(15).any(|w| w == b"gateway.discord") => {
             // Masaüstü uygulamasının güncelleyicisi tarayıcılardan farklı bağlanır; ayrıca denenir.
-            if detect::app_path_open("updates.discord.com") { Health::Good } else { Health::Bad("Site açık, uygulama bağlanamıyor") }
+            if detect::app_path_open("updates.discord.com") { Health::Good } else { Health::Bad(crate::t!("Site açık, uygulama bağlanamıyor", "Site works, the app can't connect")) }
         }
-        Ok(_) => Health::Bad("Beklenmeyen cevap geldi"),
-        Err(e) => { crate::log!("Discord kontrolü: {e:?}"); Health::Bad("Ulaşılamıyor, yeniden denenecek") }
+        Ok(_) => Health::Bad(crate::t!("Beklenmeyen cevap geldi", "Unexpected response")),
+        Err(e) => { crate::tlog!("Discord kontrolü: {e:?}", "Discord check: {e:?}"); Health::Bad(crate::t!("Ulaşılamıyor, yeniden denenecek", "Unreachable, will retry")) }
     }
 }
 fn check_roblox(h: &Http) -> Health {
-    if let Err(e) = h.get("www.roblox.com", "/robots.txt", None) { crate::log!("Roblox kontrolü: {e:?}"); return Health::Bad("Ulaşılamıyor, yeniden denenecek"); }
+    if let Err(e) = h.get("www.roblox.com", "/robots.txt", None) { crate::tlog!("Roblox kontrolü: {e:?}", "Roblox check: {e:?}"); return Health::Bad(crate::t!("Ulaşılamıyor, yeniden denenecek", "Unreachable, will retry")); }
     // Herhangi bir HTTP cevabı, görsel sunucusuna ulaşıldığını gösterir.
-    if let Err(e) = h.get("tr.rbxcdn.com", "/", None) { crate::log!("Görsel kontrolü: {e:?}"); return Health::Bad("Site açık, görsel sunucusu yanıtsız"); }
+    if let Err(e) = h.get("tr.rbxcdn.com", "/", None) { crate::tlog!("Görsel kontrolü: {e:?}", "Image check: {e:?}"); return Health::Bad(crate::t!("Site açık, görsel sunucusu yanıtsız", "Site works, image server not responding")); }
     Health::Good
 }
 
@@ -100,7 +100,7 @@ fn probe(link: Arc<Link>, mut cfg: Config) {
             for wait in [0u64, 4, 10, 20, 40, 60].into_iter().chain(std::iter::repeat(120)) {
                 std::thread::sleep(Duration::from_secs(wait));
                 if link.generation.load(Ordering::SeqCst) != my { return; }
-                let r = Http::new(12000).map_or(Health::Bad("Kontrol edilemedi"), |h| check(&h));
+                let r = Http::new(12000).map_or(Health::Bad(crate::t!("Kontrol edilemedi", "Couldn't check")), |h| check(&h));
                 if link.generation.load(Ordering::SeqCst) != my { return; }
                 link.set(|s| put(s, r));
                 if r == Health::Good { return; }
@@ -151,8 +151,8 @@ fn worker(rx: Receiver<Cmd>, link: Arc<Link>, system: bool) {
                         fails += 1;
                         let wait = (fails as u64 * 3).min(30);
                         retry_at = Instant::now() + Duration::from_secs(wait);
-                        crate::log!("başlatılamadı: {e}; {wait} sn sonra yeniden denenecek");
-                        let e = format!("{e}. Yeniden denenecek.");
+                        crate::tlog!("başlatılamadı: {e}; {wait} sn sonra yeniden denenecek", "couldn't start: {e}; retrying in {wait} s");
+                        let e = crate::tf!("{e}. Yeniden denenecek.", "{e}. Will retry.");
                         link.set(|s| { s.phase = Phase::Off; s.error = Some(e); }); }
                 }
             }
@@ -210,10 +210,10 @@ fn latest_tag() -> Option<String> {
     let rest = text.split_once("\"tag_name\"")?.1.split('"').nth(1)?.to_string();
     (code == 200).then_some(rest)
 }
-const PAGES: [(Page, &str); 5] = [(Page::Gate, "Geçit"), (Page::Sites, "Siteler"), (Page::Activity, "Etkinlik"), (Page::Test, "Test"), (Page::Settings, "Ayarlar")];
+const PAGES: [(Page, &str, &str); 5] = [(Page::Gate, "Geçit", "Gate"), (Page::Sites, "Siteler", "Sites"), (Page::Activity, "Etkinlik", "Activity"), (Page::Test, "Test", "Test"), (Page::Settings, "Ayarlar", "Settings")];
 fn tab_rect(i: usize) -> D2D_RECT_F { let w = W / PAGES.len() as f32; rect(i as f32 * w, TABS, (i + 1) as f32 * w, H) }
 fn seg_rect(i: usize, n: usize, y: f32) -> D2D_RECT_F { let w = (W - 40.0) / n as f32; rect(20.0 + i as f32 * w, y, 20.0 + (i + 1) as f32 * w, y + 36.0) }
-fn size(b: u64) -> String { let mb = b as f64 / 1e6; if mb < 1000.0 { format!("{mb:.0} MB") } else { format!("{:.1} GB", mb / 1000.0).replace('.', ",") } }
+fn size(b: u64) -> String { let mb = b as f64 / 1e6; if mb < 1000.0 { format!("{mb:.0} MB") } else { format!("{:.1} GB", mb / 1000.0).replace('.', if crate::lang::tr() { "," } else { "." }) } }
 
 
 struct Fonts { heading: IDWriteTextFormat, title: IDWriteTextFormat, body: IDWriteTextFormat, strong: IDWriteTextFormat, small: IDWriteTextFormat, small_center: IDWriteTextFormat, button: IDWriteTextFormat }
@@ -301,7 +301,7 @@ impl App {
     fn submit(&self) {
         let text = self.typed();
         if text.trim().is_empty() { self.focus_on(Hit::Field); return; }
-        let Some(d) = normalize(&text) else { self.note.replace(Some("Geçerli bir adres değil. Örnek: ornek.com".into())); self.redraw(); return };
+        let Some(d) = normalize(&text) else { self.note.replace(Some(crate::t!("Geçerli bir adres değil. Örnek: ornek.com", "Not a valid address. Example: example.com").into())); self.redraw(); return };
         if self.page.get() == Page::Test { self.test_site(d); return; }
         if self.add_site(d) { unsafe { let _ = SetWindowTextW(self.edit, w!("")); } }
         self.redraw();
@@ -312,7 +312,7 @@ impl App {
             let mut c = self.cfg.borrow_mut();
             let c = &mut *c;
             let (to, other) = if avoid { (&mut c.exclude, &mut c.extra) } else { (&mut c.extra, &mut c.exclude) };
-            if to.contains(&d) { self.note.replace(Some(format!("{d} zaten listede"))); return false; }
+            if to.contains(&d) { self.note.replace(Some(crate::tf!("{d} zaten listede", "{d} is already in the list"))); return false; }
             other.retain(|x| *x != d); // aynı site iki listede birden olmasın
             to.push(d);
         }
@@ -356,13 +356,13 @@ impl App {
             }
             Hit::Provider(i) => { self.cfg.borrow_mut().provider = i; self.changed(); }
             // Yönetici yetkisiyle çalışan görev yalnızca Program Files'taki kopyayı göstermeli.
-            Hit::Autostart | Hit::Uninstall if !crate::install::is_installed_copy() => { self.note.replace(Some("Önce Geçit'i kur: dosyayı yeniden açıp soruya Evet de.".into())); }
+            Hit::Autostart | Hit::Uninstall if !crate::install::is_installed_copy() => { self.note.replace(Some(crate::t!("Önce Geçit'i kur: dosyayı yeniden açıp soruya Evet de.", "Install Gate first: open the file again and answer Yes.").into())); }
             Hit::Autostart => {
                 let on = !self.autostart.get();
                 match win::set_autostart(on) {
                     Ok(()) => {
                         self.autostart.set(on);
-                        self.note.replace(Some(if on { "7/24 çalışma kuruldu." } else { "7/24 çalışma kaldırıldı. Geçit şimdilik açık kalır." }.into()));
+                        self.note.replace(Some(if on { crate::t!("7/24 çalışma kuruldu.", "24/7 mode is installed.") } else { crate::t!("7/24 çalışma kaldırıldı. Geçit şimdilik açık kalır.", "24/7 mode is removed. Gate stays on for now.") }.into()));
                         if on && self.phase() == Phase::Off { self.power(); }
                     }
                     Err(e) => { self.note.replace(Some(e)); }
@@ -374,7 +374,7 @@ impl App {
                 let on = self.phase() == Phase::On;
                 self.link.set(|s| s.phase = Phase::Busy);
                 let _ = self.tx.send(Cmd::Repair(on.then(|| self.cfg.borrow().clone())));
-                self.note.replace(Some("Geçit ayarları temizlendi.".into()));
+                self.note.replace(Some(crate::t!("Geçit ayarları temizlendi.", "Gate's Windows settings were reset.").into()));
             },
             Hit::Newer => {
                 if self.link.newer.lock().unwrap().is_some() {
@@ -382,14 +382,14 @@ impl App {
                     unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), &HSTRING::from(RELEASES), PCWSTR::null(), SW_SHOWNORMAL); }
                     return;
                 }
-                self.note.replace(Some("Bakılıyor".into()));
+                self.note.replace(Some(crate::t!("Bakılıyor", "Checking").into()));
                 let link = self.link.clone();
                 crate::engine::spawn("surum", move || {
                     let mine = env!("CARGO_PKG_VERSION");
                     let text = match latest_tag() {
-                        Some(t) if is_newer(&t, mine) => { let s = format!("Yeni sürüm var: {}", t.trim_start_matches('v')); *link.newer.lock().unwrap() = Some(t); s }
-                        Some(_) => "En güncel sürümü kullanıyorsun.".into(),
-                        None => "Sürüm bilgisi alınamadı. Bağlantını kontrol edip yeniden dene.".into(),
+                        Some(t) if is_newer(&t, mine) => { let s = crate::tf!("Yeni sürüm var: {}", "New version available: {}", t.trim_start_matches('v')); *link.newer.lock().unwrap() = Some(t); s }
+                        Some(_) => crate::t!("En güncel sürümü kullanıyorsun.", "You have the latest version.").into(),
+                        None => crate::t!("Sürüm bilgisi alınamadı. Bağlantını kontrol edip yeniden dene.", "Couldn't check for updates. Check your connection and try again.").into(),
                     };
                     *link.notice.lock().unwrap() = Some(text);
                     link.set(|_| {});
@@ -456,7 +456,8 @@ impl App {
         match self.page.get() { Page::Gate => self.draw_gate(c)?, Page::Sites => self.draw_sites(c), Page::Activity => self.draw_activity(c), Page::Test => self.draw_test(c)?, Page::Settings => self.draw_settings(c) }
         // Alt sekmeler
         c.fill_round(rect(0.0, TABS, W, H), 0.0, CARD);
-        for (i, (p, name)) in PAGES.iter().enumerate() {
+        for (i, (p, tr, en)) in PAGES.iter().enumerate() {
+            let name = crate::lang::pick(tr, en);
             let r = tab_rect(i);
             let here = self.page.get() == *p;
             c.text(name, &self.fonts.button, r, if here || self.hot(Hit::Tab(*p)) { TEXT } else { MUTED });
@@ -506,37 +507,39 @@ impl App {
         else { c.ring(cx, cy, 60.5, mix(LINE, ON, on), 1.5); }
         if self.focus.get() == Some(Hit::Power) { c.ring(cx, cy, 66.0, TEXT, 1.5); }
 
-        let title = match st.phase { Phase::On => "Açık", Phase::Off => "Kapalı", Phase::Busy if cfg.enabled => "Açılıyor", Phase::Busy => "Kapanıyor" };
+        let title = match st.phase { Phase::On => crate::t!("Açık", "On"), Phase::Off => crate::t!("Kapalı", "Off"), Phase::Busy if cfg.enabled => crate::t!("Açılıyor", "Turning on"), Phase::Busy => crate::t!("Kapanıyor", "Turning off") };
         c.text(title, &f.title, rect(20.0, 164.0, W - 20.0, 196.0), TEXT);
         let nothing = !cfg.everything && !cfg.discord && !cfg.roblox && cfg.extra.is_empty();
         let note = self.note.borrow().clone();
         let stats = self.stats();
+        let down = self.link.shared.lock().unwrap().as_ref().is_some_and(|s| s.line_down());
         let (sub, col) = match (&st.error, &note, st.phase) {
             (Some(e), ..) => (e.clone(), BAD),
             (_, Some(n), _) => (n.clone(), BAD),
-            (_, _, Phase::On) if nothing => ("Listede site yok".into(), MUTED),
-            (_, _, Phase::On) => (stats.map_or("Hazır".into(), |s| format!("{} açık bağlantı, {} aktarıldı", s.0, size(s.1))), MUTED),
-            _ => ("Açmak için düğmeye bas".into(), MUTED),
+            (_, _, Phase::On) if down => (crate::t!("İnternetten yanıt gelmiyor. Bağlantı gelince Geçit kendiliğinden devam eder.", "No response from the internet. Gate will continue by itself when it's back.").into(), BAD),
+            (_, _, Phase::On) if nothing => (crate::t!("Listede site yok", "No sites in the list").into(), MUTED),
+            (_, _, Phase::On) => (stats.map_or(crate::t!("Hazır", "Ready").into(), |s| crate::tf!("{} açık bağlantı, {} aktarıldı", "Open connections: {}, transferred: {}", s.0, size(s.1))), MUTED),
+            _ => (crate::t!("Açmak için düğmeye bas", "Press the button to turn on").into(), MUTED),
         };
         c.text(&sub, &f.small_center, rect(24.0, 198.0, W - 24.0, 234.0), col);
 
-        self.segments(c, &[(Hit::Scope(false), "Seçili siteler"), (Hit::Scope(true), "Tüm bilgisayar")], cfg.everything as usize, 246.0);
-        let about = if cfg.everything { "Her program ve tarayıcıda engelli siteler otomatik bulunup açılır. Engelsiz siteler ve oyunlar doğrudan bağlanır." }
-            else { "Yalnızca Discord, Roblox ve Siteler sayfasına eklediklerin geçitten geçer. Bütün programlarda çalışır." };
+        self.segments(c, &[(Hit::Scope(false), crate::t!("Seçili siteler", "Selected sites")), (Hit::Scope(true), crate::t!("Tüm bilgisayar", "Whole computer"))], cfg.everything as usize, 246.0);
+        let about = if cfg.everything { crate::t!("Her program ve tarayıcıda engelli siteler otomatik bulunup açılır. Engelsiz siteler ve oyunlar doğrudan bağlanır.", "Blocked sites are found and opened automatically in every app and browser. Other sites and games connect directly.") }
+            else { crate::t!("Yalnızca Discord, Roblox ve Siteler sayfasına eklediklerin geçitten geçer. Bütün programlarda çalışır.", "Only Discord, Roblox and the sites you add on the Sites page go through Gate. Works in every app.") };
         c.text(about, &f.small, rect(22.0, 292.0, W - 22.0, 346.0), MUTED);
 
         c.fill_round(rect(20.0, 356.0, W - 20.0, 476.0), 12.0, CARD);
         c.line(36.0, 416.0, W - 36.0, 416.0, LINE, 1.0)?;
         for (h, name, y, a, enabled, health, good) in [
-            (Hit::Discord, "Discord", 356.0, da, cfg.discord, st.discord, "Çalışıyor"),
-            (Hit::Roblox, "Roblox", 416.0, ra, cfg.roblox, st.roblox, "Site ve görseller çalışıyor"),
+            (Hit::Discord, "Discord", 356.0, da, cfg.discord, st.discord, crate::t!("Çalışıyor", "Working")),
+            (Hit::Roblox, "Roblox", 416.0, ra, cfg.roblox, st.roblox, crate::t!("Site ve görseller çalışıyor", "Site and images are working")),
         ] {
             let (s, col) = match (enabled || cfg.everything, st.phase, health) {
-                (false, ..) => ("Geçitten geçmiyor", MUTED),
+                (false, ..) => (crate::t!("Geçitten geçmiyor", "Not going through Gate"), MUTED),
                 (_, Phase::On, Health::Good) => (good, ON),
                 (_, Phase::On, Health::Bad(m)) => (m, BAD),
-                (_, Phase::On, _) => ("Kontrol ediliyor", MUTED),
-                _ => ("Geçit kapalı", MUTED),
+                (_, Phase::On, _) => (crate::t!("Kontrol ediliyor", "Checking"), MUTED),
+                _ => (crate::t!("Geçit kapalı", "Gate is off"), MUTED),
             };
             c.text(name, &f.strong, rect(36.0, y + 9.0, 280.0, y + 31.0), TEXT);
             c.text(s, &f.small, rect(36.0, y + 31.0, 290.0, y + 51.0), col);
@@ -546,13 +549,13 @@ impl App {
             }
         }
         if let Some(o) = self.other.get() {
-            c.text(&format!("{o} da açık. Discord onun üzerinden gidiyor olabilir; Geçit'i denemek için onu kapat."), &f.small_center, rect(24.0, 520.0, W - 24.0, 560.0), TEXT);
+            c.text(&crate::tf!("{o} da açık. Discord onun üzerinden gidiyor olabilir; Geçit'i denemek için onu kapat.", "{o} is also running. Discord may be going through it; close it to test Gate."), &f.small_center, rect(24.0, 520.0, W - 24.0, 560.0), TEXT);
         }
         let extra = match (cfg.everything, self.found.borrow().len(), cfg.extra.len()) {
-            (true, 0, _) => "Henüz başka engelli siteye rastlanmadı".to_string(),
-            (true, n, _) => format!("{n} engelli adres otomatik bulundu"),
-            (false, _, 0) => "Başka site eklemek için Siteler sayfasını aç".to_string(),
-            (false, _, n) => format!("Ayrıca {n} site eklendi"),
+            (true, 0, _) => crate::t!("Henüz başka engelli siteye rastlanmadı", "No other blocked sites found yet").to_string(),
+            (true, n, _) => crate::tf!("{n} engelli adres otomatik bulundu", "Blocked sites found automatically: {n}"),
+            (false, _, 0) => crate::t!("Başka site eklemek için Siteler sayfasını aç", "Open the Sites page to add more sites").to_string(),
+            (false, _, n) => crate::tf!("Ayrıca {n} site eklendi", "Extra sites added: {n}"),
         };
         c.text(&extra, &f.small_center, rect(20.0, 492.0, W - 20.0, 514.0), MUTED);
         Ok(())
@@ -560,22 +563,22 @@ impl App {
 
     fn draw_sites(&self, c: &Canvas) {
         let f = &self.fonts;
-        c.text("Siteler", &f.heading, rect(20.0, 20.0, W - 20.0, 50.0), TEXT);
-        self.segments(c, &[(Hit::Seg(0), "Geçitten geçsin"), (Hit::Seg(1), "Dokunma"), (Hit::Seg(2), "Bulunanlar")], self.seg.get(), 60.0);
+        c.text(crate::t!("Siteler", "Sites"), &f.heading, rect(20.0, 20.0, W - 20.0, 50.0), TEXT);
+        self.segments(c, &[(Hit::Seg(0), crate::t!("Geçitten geçsin", "Through Gate")), (Hit::Seg(1), crate::t!("Dokunma", "Bypass")), (Hit::Seg(2), crate::t!("Bulunanlar", "Found"))], self.seg.get(), 60.0);
         let list = self.sites();
         let everything = self.cfg.borrow().everything;
         let about = match self.seg.get() {
-            0 => "Bu siteler bütün programlarda geçitten geçer.",
-            1 => "Bu siteler hiçbir zaman geçitten geçmez. Sorun çıkaran bir site olursa buraya ekle.",
-            _ if everything => "\"Tüm bilgisayar\" modunda engelli olduğu anlaşılan adresler.",
-            _ => "Bu liste yalnızca \"Tüm bilgisayar\" modunda dolar.",
+            0 => crate::t!("Bu siteler bütün programlarda geçitten geçer.", "These sites go through Gate in every app."),
+            1 => crate::t!("Bu siteler hiçbir zaman geçitten geçmez. Sorun çıkaran bir site olursa buraya ekle.", "These sites never go through Gate. If a site has problems, add it here."),
+            _ if everything => crate::t!("\"Tüm bilgisayar\" modunda engelli olduğu anlaşılan adresler.", "Sites found to be blocked in \"Whole computer\" mode."),
+            _ => crate::t!("Bu liste yalnızca \"Tüm bilgisayar\" modunda dolar.", "This list only fills in \"Whole computer\" mode."),
         };
         let note = self.note.borrow().clone();
         c.text(note.as_deref().unwrap_or(about), &f.small, rect(22.0, 106.0, W - 22.0, 144.0), if note.is_some() { BAD } else { MUTED });
-        if self.seg.get() < 2 { self.field(c, 150.0); self.button(c, Hit::Action, rect(284.0, 150.0, W - 20.0, 188.0), "Ekle"); }
+        if self.seg.get() < 2 { self.field(c, 150.0); self.button(c, Hit::Action, rect(284.0, 150.0, W - 20.0, 188.0), crate::t!("Ekle", "Add")); }
         let top = self.list_top();
         if list.is_empty() {
-            if self.seg.get() < 2 { c.text("Liste boş. Adresi yazıp Ekle'ye bas.", &f.small, rect(22.0, top + 4.0, W - 22.0, top + 24.0), MUTED); }
+            if self.seg.get() < 2 { c.text(crate::t!("Liste boş. Adresi yazıp Ekle'ye bas.", "The list is empty. Type an address and press Add."), &f.small, rect(22.0, top + 4.0, W - 22.0, top + 24.0), MUTED); }
             return;
         }
         unsafe { c.t.PushAxisAlignedClip(&rect(0.0, top - 4.0, W, LIST_BOTTOM + 2.0), D2D1_ANTIALIAS_MODE_ALIASED) };
@@ -585,7 +588,7 @@ impl App {
             c.text(d, &f.body, rect(22.0, y + 6.0, W - 96.0, y + 28.0), TEXT);
             let r = rect(W - 90.0, y + 2.0, W - 20.0, y + ROW - 2.0);
             if self.hot(Hit::Remove(i)) { c.fill_round(r, 6.0, CARD); }
-            c.text(if self.seg.get() == 2 { "Dokunma" } else { "Kaldır" }, &f.button, r, if self.hot(Hit::Remove(i)) { TEXT } else { MUTED });
+            c.text(if self.seg.get() == 2 { crate::t!("Dokunma", "Bypass") } else { crate::t!("Kaldır", "Remove") }, &f.button, r, if self.hot(Hit::Remove(i)) { TEXT } else { MUTED });
             self.ring(c, Hit::Remove(i), rect(r.left + 3.0, r.top + 3.0, r.right - 3.0, r.bottom - 3.0), 6.0);
         }
         unsafe { c.t.PopAxisAlignedClip() };
@@ -604,11 +607,11 @@ impl App {
     /// Geçitten geçen son bağlantılar.
     fn draw_activity(&self, c: &Canvas) {
         let f = &self.fonts;
-        c.text("Etkinlik", &f.heading, rect(20.0, 20.0, W - 20.0, 50.0), TEXT);
-        c.text("Geçitten geçen son adresler. Geçit kapanınca silinir.", &f.small, rect(22.0, 54.0, W - 22.0, 74.0), MUTED);
+        c.text(crate::t!("Etkinlik", "Activity"), &f.heading, rect(20.0, 20.0, W - 20.0, 50.0), TEXT);
+        c.text(crate::t!("Geçitten geçen son adresler. Geçit kapanınca silinir.", "Recent addresses through Gate. Cleared when Gate turns off."), &f.small, rect(22.0, 54.0, W - 22.0, 74.0), MUTED);
         let (list, top) = (self.events.borrow(), self.list_top());
         if list.is_empty() {
-            let s = if self.phase() == Phase::On { "Henüz bağlantı yok. Engelli bir site ya da uygulama açınca burada görünür." } else { "Geçit kapalı." };
+            let s = if self.phase() == Phase::On { crate::t!("Henüz bağlantı yok. Engelli bir site ya da uygulama açınca burada görünür.", "No connections yet. Open a blocked site or app and it will appear here.") } else { crate::t!("Geçit kapalı.", "Gate is off.") };
             return c.text(s, &f.small, rect(22.0, top + 4.0, W - 22.0, top + 44.0), MUTED);
         }
         unsafe { c.t.PushAxisAlignedClip(&rect(0.0, top - 4.0, W, LIST_BOTTOM + 2.0), D2D1_ANTIALIAS_MODE_ALIASED) };
@@ -617,7 +620,7 @@ impl App {
             if y > LIST_BOTTOM || y + ROW < top { continue; }
             let name = if e.count > 1 { format!("{}  ×{}", e.host, e.count) } else { e.host.clone() };
             c.text(&name, &f.body, rect(22.0, y + 6.0, W - 124.0, y + 28.0), TEXT);
-            let (s, col) = match e.result { Ok(crate::tls::Strategy::Direct) => ("Doğrudan", MUTED), Ok(_) => ("Açıldı", ON), Err(m) => (m, BAD) };
+            let (s, col) = match e.result { Ok(crate::tls::Strategy::Direct) => (crate::t!("Doğrudan", "Direct"), MUTED), Ok(_) => (crate::t!("Açıldı", "Opened"), ON), Err(m) => (m, BAD) };
             c.text(s, &f.body, rect(W - 118.0, y + 6.0, W - 14.0, y + 28.0), col);
         }
         unsafe { c.t.PopAxisAlignedClip() };
@@ -632,69 +635,69 @@ impl App {
             c.text(value, &f.body, rect(176.0, y, W - 30.0, y + 22.0), col);
         };
         c.text("Test", &f.heading, rect(20.0, 20.0, W - 20.0, 50.0), TEXT);
-        c.text("Bir site engelli mi, geçit açabiliyor mu?", &f.small, rect(22.0, 54.0, W - 22.0, 74.0), MUTED);
+        c.text(crate::t!("Bir site engelli mi, geçit açabiliyor mu?", "Is a site blocked, and can Gate open it?"), &f.small, rect(22.0, 54.0, W - 22.0, 74.0), MUTED);
         self.field(c, 84.0);
-        self.button(c, Hit::Action, rect(284.0, 84.0, W - 20.0, 122.0), "Dene");
+        self.button(c, Hit::Action, rect(284.0, 84.0, W - 20.0, 122.0), crate::t!("Dene", "Test"));
         c.fill_round(rect(20.0, 136.0, W - 20.0, 296.0), 12.0, CARD);
         let note = self.note.borrow().clone();
         match (&note, t.running, &t.report) {
             (Some(n), ..) => c.text(n, &f.body, rect(36.0, 152.0, W - 36.0, 196.0), BAD),
-            (_, true, _) => c.text("Deneniyor", &f.body, rect(36.0, 152.0, W - 36.0, 174.0), MUTED),
-            (_, _, None) => c.text("Sonuç burada görünecek.", &f.body, rect(36.0, 152.0, W - 36.0, 174.0), MUTED),
+            (_, true, _) => c.text(crate::t!("Deneniyor", "Testing"), &f.body, rect(36.0, 152.0, W - 36.0, 174.0), MUTED),
+            (_, _, None) => c.text(crate::t!("Sonuç burada görünecek.", "The result will appear here."), &f.body, rect(36.0, 152.0, W - 36.0, 174.0), MUTED),
             (_, _, Some(r)) => {
                 let verdict = match (r.direct, r.gate, r.blocked()) {
-                    (None, ..) => ("Böyle bir site bulunamadı", BAD),
-                    (Some(Attempt::Unreachable), ..) => ("Sunucu yanıt vermiyor", BAD),
-                    (_, Some(_), true) => ("Engelli, geçit açabiliyor", ON),
-                    (_, None, true) => ("Engelli, geçit açamadı", BAD),
-                    (Some(Attempt::Open), ..) => ("Engelli değil, geçit gerekmiyor", TEXT),
-                    _ => ("Bağlantı kesildi, sorun sitede olabilir", BAD),
+                    (None, ..) => (crate::t!("Böyle bir site bulunamadı", "No such site was found"), BAD),
+                    (Some(Attempt::Unreachable), ..) => (crate::t!("Sunucu yanıt vermiyor", "The server is not responding"), BAD),
+                    (_, Some(_), true) => (crate::t!("Engelli, geçit açabiliyor", "Blocked, Gate can open it"), ON),
+                    (_, None, true) => (crate::t!("Engelli, geçit açamadı", "Blocked, Gate couldn't open it"), BAD),
+                    (Some(Attempt::Open), ..) => (crate::t!("Engelli değil, geçit gerekmiyor", "Not blocked, Gate isn't needed"), TEXT),
+                    _ => (crate::t!("Bağlantı kesildi, sorun sitede olabilir", "Connection cut, the site may be at fault"), BAD),
                 };
                 c.text(&r.host, &f.strong, rect(36.0, 148.0, W - 36.0, 170.0), TEXT);
                 c.text(verdict.0, &f.body, rect(36.0, 170.0, W - 36.0, 192.0), verdict.1);
-                line(204.0, "Operatör DNS'i", match r.dns { Some(true) => "Engelliyor", Some(false) => "Temiz", None => "Belirlenemedi" }, TEXT);
-                line(228.0, "Doğrudan", match r.direct { Some(Attempt::Open) => "Açılıyor", Some(Attempt::Cut) => "Kesiliyor", Some(Attempt::Unreachable) => "Yanıt yok", None => "Denenmedi" }, TEXT);
-                if r.blocked() && !self.cfg.borrow().matcher().matches(&r.host) { self.button(c, Hit::AddTested, rect(36.0, 256.0, 176.0, 286.0), "Listeye ekle"); }
-                else { line(252.0, "Geçitten", match (r.gate, r.apps) { (None, _) => "Açılamadı", (_, true) => "Tarayıcı ve uygulamalar", _ => "Yalnızca tarayıcı" }, TEXT); }
+                line(204.0, crate::t!("Operatör DNS'i", "ISP's DNS"), match r.dns { Some(true) => crate::t!("Engelliyor", "Blocks it"), Some(false) => crate::t!("Temiz", "Clean"), None => crate::t!("Belirlenemedi", "Unknown") }, TEXT);
+                line(228.0, crate::t!("Doğrudan", "Direct"), match r.direct { Some(Attempt::Open) => crate::t!("Açılıyor", "Opens"), Some(Attempt::Cut) => crate::t!("Kesiliyor", "Gets cut"), Some(Attempt::Unreachable) => crate::t!("Yanıt yok", "No response"), None => crate::t!("Denenmedi", "Not tested") }, TEXT);
+                if r.blocked() && !self.cfg.borrow().matcher().matches(&r.host) { self.button(c, Hit::AddTested, rect(36.0, 256.0, 176.0, 286.0), crate::t!("Listeye ekle", "Add to list")); }
+                else { line(252.0, crate::t!("Geçitten", "Through Gate"), match (r.gate, r.apps) { (None, _) => crate::t!("Açılamadı", "Couldn't open"), (_, true) => crate::t!("Tarayıcı ve uygulamalar", "Browser and apps"), _ => crate::t!("Yalnızca tarayıcı", "Browser only") }, TEXT); }
             }
         }
-        c.text("Gecikme", &f.strong, rect(20.0, 322.0, 200.0, 344.0), TEXT);
-        self.button(c, Hit::Measure, rect(284.0, 314.0, W - 20.0, 350.0), if t.measuring { "Ölçülüyor" } else { "Ölç" });
+        c.text(crate::t!("Gecikme", "Latency"), &f.strong, rect(20.0, 322.0, 200.0, 344.0), TEXT);
+        self.button(c, Hit::Measure, rect(284.0, 314.0, W - 20.0, 350.0), if t.measuring { crate::t!("Ölçülüyor", "Measuring") } else { crate::t!("Ölç", "Measure") });
         c.fill_round(rect(20.0, 362.0, W - 20.0, 470.0), 12.0, CARD);
-        for (i, name) in ["İnternet hattın", "Discord", "Roblox"].iter().enumerate() {
+        for (i, name) in [crate::t!("İnternet hattın", "Your internet"), "Discord", "Roblox"].iter().enumerate() {
             let (v, col) = match &t.latency[i] {
                 None => ("-".to_string(), MUTED),
-                Some(None) => ("Yanıt yok".into(), BAD),
-                Some(Some((m, x))) => (format!("{m} ms, en yüksek {x} ms"), if *m > 150 || *x > 400 { BAD } else { TEXT }),
+                Some(None) => (crate::t!("Yanıt yok", "No response").into(), BAD),
+                Some(Some((m, x))) => (crate::tf!("{m} ms, en yüksek {x} ms", "{m} ms, highest {x} ms"), if *m > 150 || *x > 400 { BAD } else { TEXT }),
             };
             line(374.0 + i as f32 * 30.0, name, &v, col);
         }
-        c.text("Geçitten bağımsız, sunucuya doğrudan ölçülür. Hattın yüksekse oyundaki gecikme internetten gelir. Oyun trafiği geçide hiç girmez.", &f.small, rect(22.0, 482.0, W - 22.0, 540.0), MUTED);
+        c.text(crate::t!("Geçitten bağımsız, sunucuya doğrudan ölçülür. Hattın yüksekse oyundaki gecikme internetten gelir. Oyun trafiği geçide hiç girmez.", "Measured directly to the server, without Gate. If your line is high, in-game lag comes from your internet. Game traffic never enters Gate."), &f.small, rect(22.0, 482.0, W - 22.0, 540.0), MUTED);
         Ok(())
     }
 
     fn draw_settings(&self, c: &Canvas) {
         let f = &self.fonts;
-        c.text("Ayarlar", &f.heading, rect(20.0, 20.0, W - 20.0, 50.0), TEXT);
+        c.text(crate::t!("Ayarlar", "Settings"), &f.heading, rect(20.0, 20.0, W - 20.0, 50.0), TEXT);
         c.fill_round(rect(20.0, 62.0, W - 20.0, 130.0), 12.0, CARD);
-        c.text("7/24 açık kalsın", &f.strong, rect(36.0, 74.0, 264.0, 96.0), TEXT);
+        c.text(crate::t!("7/24 açık kalsın", "Keep running 24/7"), &f.strong, rect(36.0, 74.0, 264.0, 96.0), TEXT);
         let on = self.autostart.get();
-        c.text(if on { "Kurulu. Kapanırsa kendiliğinden açılır" } else { "Windows ile başlar, hep açık kalır" }, &f.small, rect(36.0, 97.0, 264.0, 118.0), if on { ON } else { MUTED });
-        self.button(c, Hit::Autostart, rect(W - 112.0, 78.0, W - 36.0, 114.0), if on { "Kaldır" } else { "Kur" });
+        c.text(if on { crate::t!("Kurulu. Kapanırsa kendiliğinden açılır", "Installed. Restarts itself if closed") } else { crate::t!("Windows ile başlar, hep açık kalır", "Starts with Windows, stays on") }, &f.small, rect(36.0, 97.0, 264.0, 118.0), if on { ON } else { MUTED });
+        self.button(c, Hit::Autostart, rect(W - 112.0, 78.0, W - 36.0, 114.0), if on { crate::t!("Kaldır", "Remove") } else { crate::t!("Kur", "Install") });
 
-        c.text("Şifreli DNS", &f.strong, rect(20.0, 154.0, W - 20.0, 176.0), TEXT);
+        c.text(crate::t!("Şifreli DNS", "Encrypted DNS"), &f.strong, rect(20.0, 154.0, W - 20.0, 176.0), TEXT);
         self.segments(c, &[(Hit::Provider(0), crate::doh::PROVIDERS[0]), (Hit::Provider(1), crate::doh::PROVIDERS[1])], self.cfg.borrow().provider, 184.0);
-        c.text("Biri yanıt vermezse diğerine kendiliğinden geçilir.", &f.small, rect(22.0, 228.0, W - 22.0, 248.0), MUTED);
+        c.text(crate::t!("Biri yanıt vermezse diğerine kendiliğinden geçilir.", "If one doesn't respond, the other is used automatically."), &f.small, rect(22.0, 228.0, W - 22.0, 248.0), MUTED);
 
-        c.text("Bir şey bozulursa", &f.strong, rect(20.0, 276.0, W - 20.0, 298.0), TEXT);
-        c.text("Onar düğmesi geçidin Windows'a yazdığı her şeyi silip temiz biçimde yeniden kurar.", &f.small, rect(22.0, 300.0, W - 22.0, 340.0), MUTED);
-        self.button(c, Hit::Repair, rect(20.0, 348.0, 184.0, 386.0), "Onar");
-        self.button(c, Hit::Log, rect(196.0, 348.0, W - 20.0, 386.0), "Günlüğü aç");
-        self.button(c, Hit::Newer, rect(20.0, 446.0, 184.0, 484.0), if self.link.newer.lock().unwrap().is_some() { "Yeni sürümü indir" } else { "Güncelleme denetle" });
-        self.button(c, Hit::Uninstall, rect(196.0, 446.0, W - 20.0, 484.0), "Geçit'i kaldır");
+        c.text(crate::t!("Bir şey bozulursa", "If something breaks"), &f.strong, rect(20.0, 276.0, W - 20.0, 298.0), TEXT);
+        c.text(crate::t!("Onar düğmesi geçidin Windows'a yazdığı her şeyi silip temiz biçimde yeniden kurar.", "Repair removes everything Gate wrote to Windows and sets it up again cleanly."), &f.small, rect(22.0, 300.0, W - 22.0, 340.0), MUTED);
+        self.button(c, Hit::Repair, rect(20.0, 348.0, 184.0, 386.0), crate::t!("Onar", "Repair"));
+        self.button(c, Hit::Log, rect(196.0, 348.0, W - 20.0, 386.0), crate::t!("Günlüğü aç", "Open log"));
+        self.button(c, Hit::Newer, rect(20.0, 446.0, 184.0, 484.0), if self.link.newer.lock().unwrap().is_some() { crate::t!("Yeni sürümü indir", "Download update") } else { crate::t!("Güncelleme denetle", "Check for updates") });
+        self.button(c, Hit::Uninstall, rect(196.0, 446.0, W - 20.0, 484.0), crate::t!("Geçit'i kaldır", "Uninstall Gate"));
         if let Some(n) = self.note.borrow().as_ref() { c.text(n, &f.small, rect(22.0, 398.0, W - 22.0, 436.0), TEXT); }
-        c.text("Geçit internet adresini (IP) gizlemez ve trafiği başka bir sunucudan geçirmez. Bu yüzden VPN'in aksine hızını düşürmez.", &f.small, rect(22.0, 500.0, W - 22.0, 556.0), MUTED);
-        c.text(concat!("Sürüm ", env!("CARGO_PKG_VERSION")), &f.small, rect(22.0, 562.0, W - 22.0, 582.0), MUTED);
+        c.text(crate::t!("Geçit internet adresini (IP) gizlemez ve trafiği başka bir sunucudan geçirmez. Bu yüzden VPN'in aksine hızını düşürmez.", "Gate doesn't hide your IP address or send traffic through another server. So unlike a VPN, it doesn't slow you down."), &f.small, rect(22.0, 500.0, W - 22.0, 556.0), MUTED);
+        c.text(&crate::tf!("Sürüm {}", "Version {}", env!("CARGO_PKG_VERSION")), &f.small, rect(22.0, 562.0, W - 22.0, 582.0), MUTED);
     }
 
     fn stats(&self) -> Option<(usize, u64)> { self.link.shared.lock().unwrap().as_ref().map(|s| (s.active(), s.bytes.load(Ordering::Relaxed))) }
@@ -765,8 +768,8 @@ impl App {
     fn tray(&self, msg: NOTIFY_ICON_MESSAGE, balloon: Option<&str>) {
         let mut n = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, hIcon: self.icon, ..Default::default() };
         let put = |dst: &mut [u16], s: &str| { let n = dst.len() - 1; for (d, c) in dst[..n].iter_mut().zip(s.encode_utf16()) { *d = c; } };
-        put(&mut n.szTip, match self.phase() { Phase::On => "Geçit: açık", Phase::Off => "Geçit: kapalı", Phase::Busy => "Geçit: bekleniyor" });
-        if let Some(b) = balloon { n.uFlags |= NIF_INFO; put(&mut n.szInfoTitle, "Geçit çalışmaya devam ediyor"); put(&mut n.szInfo, b); }
+        put(&mut n.szTip, match self.phase() { Phase::On => crate::t!("Geçit: açık", "Gate: on"), Phase::Off => crate::t!("Geçit: kapalı", "Gate: off"), Phase::Busy => crate::t!("Geçit: bekleniyor", "Gate: please wait") });
+        if let Some(b) = balloon { n.uFlags |= NIF_INFO; put(&mut n.szInfoTitle, crate::t!("Geçit çalışmaya devam ediyor", "Gate is still running")); put(&mut n.szInfo, b); }
         unsafe { let _ = Shell_NotifyIconW(msg, &n); }
     }
     /// Pencere görünürken saniyede bir sayaçları tazeler.
@@ -792,10 +795,10 @@ impl App {
     fn tray_menu(&self) {
         unsafe {
             let Ok(m) = CreatePopupMenu() else { return };
-            let _ = AppendMenuW(m, MF_STRING, 1, w!("Pencereyi aç"));
-            let _ = AppendMenuW(m, MF_STRING, 2, if self.phase() == Phase::On { w!("Geçidi kapat") } else { w!("Geçidi aç") });
+            let _ = AppendMenuW(m, MF_STRING, 1, &HSTRING::from(crate::t!("Pencereyi aç", "Open window")));
+            let _ = AppendMenuW(m, MF_STRING, 2, &HSTRING::from(if self.phase() == Phase::On { crate::t!("Geçidi kapat", "Turn Gate off") } else { crate::t!("Geçidi aç", "Turn Gate on") }));
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(m, MF_STRING, 3, if self.autostart.get() { w!("Çık (7/24 kurulu, 1 dakikada geri açılır)") } else { w!("Çık") });
+            let _ = AppendMenuW(m, MF_STRING, 3, &HSTRING::from(if self.autostart.get() { crate::t!("Çık (7/24 kurulu, 1 dakikada geri açılır)", "Exit (24/7 is on, restarts within a minute)") } else { crate::t!("Çık", "Exit") }));
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
             let _ = SetForegroundWindow(self.hwnd); // dışarı tıklayınca menü kapansın
@@ -812,7 +815,7 @@ impl App {
     fn message(&self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_PAINT => {
-                if let Err(e) = self.paint() { crate::log!("çizim: {}", e.message()); }
+                if let Err(e) = self.paint() { crate::tlog!("çizim: {}", "drawing: {}", e.message()); }
                 unsafe { let _ = ValidateRect(Some(self.hwnd), None); }
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
@@ -866,7 +869,7 @@ impl App {
             // Açıkken pencereyi kapatmak geçidi kapatmaz, tepsiye iner.
             WM_CLOSE => if self.phase() == Phase::Off { unsafe { let _ = DestroyWindow(self.hwnd); } } else {
                 self.hide();
-                if !self.tray_told.replace(true) { self.tray(NIM_MODIFY, Some("Kapatmak için saatin yanındaki simgeye sağ tıkla.")); }
+                if !self.tray_told.replace(true) { self.tray(NIM_MODIFY, Some(crate::t!("Kapatmak için saatin yanındaki simgeye sağ tıkla.", "To exit, right-click the icon next to the clock."))); }
             },
             WM_ENDSESSION if wp.0 != 0 => self.shutdown(),
             WM_DESTROY => { unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); } self.tray(NIM_DELETE, None); self.shutdown(); unsafe { PostQuitMessage(0) }; }
@@ -919,7 +922,7 @@ fn fonts() -> Result<Fonts> {
     unsafe {
         let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let make = |size: f32, weight: i32, center: bool, middle: bool, wrap: bool| -> Result<IDWriteTextFormat> {
-            let f = dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT(weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("tr-TR"))?;
+            let f = dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT(weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, if crate::lang::tr() { w!("tr-TR") } else { w!("en-US") })?;
             if center { f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?; }
             if middle { f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?; }
             if !wrap {
@@ -944,8 +947,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 pub fn run(system: bool, hidden: bool) {
     if let Err(e) = run_inner(system, hidden) {
-        crate::log!("arayüz: {}", e.message());
-        unsafe { MessageBoxW(None, &HSTRING::from(format!("Geçit penceresi açılamadı.\n{}", e.message())), w!("Geçit"), MB_ICONERROR); }
+        crate::tlog!("arayüz: {}", "interface: {}", e.message());
+        unsafe { MessageBoxW(None, &HSTRING::from(crate::tf!("Geçit penceresi açılamadı.\n{}", "Couldn't open the Gate window.\n{}", e.message())), &HSTRING::from(crate::t!("Geçit", "Gate")), MB_ICONERROR); }
     }
 }
 
@@ -958,7 +961,7 @@ fn run_inner(system: bool, hidden: bool) -> Result<()> {
         let big = load(SM_CXICON).unwrap_or(icon);
         RegisterClassExW(&WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: inst, hIcon: big, hIconSm: icon, hCursor: LoadCursorW(None, IDC_ARROW)?, lpszClassName: CLASS, ..Default::default() });
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let hwnd = CreateWindowExW(Default::default(), CLASS, w!("Geçit"), style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, None, None, Some(inst), None)?;
+        let hwnd = CreateWindowExW(Default::default(), CLASS, &HSTRING::from(crate::t!("Geçit", "Gate")), style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, None, None, Some(inst), None)?;
         let dpi = GetDpiForWindow(hwnd);
         let mut r = RECT { left: 0, top: 0, right: (W * dpi as f32 / 96.0).round() as i32, bottom: (H * dpi as f32 / 96.0).round() as i32 };
         AdjustWindowRectExForDpi(&mut r, style, false, Default::default(), dpi)?;
@@ -972,7 +975,7 @@ fn run_inner(system: bool, hidden: bool) -> Result<()> {
         set(DWMWA_BORDER_COLOR, colorref(LINE).0);
 
         let edit = CreateWindowExW(Default::default(), w!("EDIT"), PCWSTR::null(), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(hwnd), None, Some(inst), None)?;
-        SendMessageW(edit, 0x1501 /* EM_SETCUEBANNER */, Some(WPARAM(1)), Some(LPARAM(w!("ornek.com").0 as isize)));
+        SendMessageW(edit, 0x1501 /* EM_SETCUEBANNER */, Some(WPARAM(1)), Some(LPARAM((if crate::lang::tr() { w!("ornek.com") } else { w!("example.com") }).0 as isize)));
         SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(250)), None);
 
         let link = Arc::new(Link { notice: Mutex::default(), newer: Mutex::default(), state: Mutex::new(State { phase: Phase::Off, error: None, discord: Health::Idle, roblox: Health::Idle }), test: Mutex::default(), shared: Mutex::default(), hwnd: AtomicIsize::new(hwnd.0 as isize), generation: AtomicU64::new(0) });

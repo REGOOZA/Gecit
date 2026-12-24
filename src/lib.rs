@@ -8,6 +8,7 @@ pub mod domains;
 pub mod detect;
 pub mod engine;
 pub mod install;
+pub mod lang;
 pub mod log;
 pub mod proxy;
 pub mod tls;

@@ -1,6 +1,6 @@
 [package]
 name = "gecit"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Discord ve Roblox için sürücüsüz, alan adı bazlı DPI geçidi"
 repository = "https://github.com/REGOOZA/Gecit"
@@ -18,7 +18,7 @@ test = false # yönetici izni bildirimi yüzünden test olarak çalıştırılam
 [dependencies]
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
-  "Win32_Foundation", "Win32_Security",
+  "Win32_Globalization", "Win32_Foundation", "Win32_Security",
   "Win32_Networking_WinSock", "Win32_Networking_WinHttp",
   "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
   "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Registry",

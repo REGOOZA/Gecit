@@ -95,13 +95,13 @@ impl Strategy {
     ];
     pub fn name(self) -> &'static str {
         match self {
-            Strategy::Direct => "doğrudan",
-            Strategy::RecordSplit => "kayıt+paket bölme",
-            Strategy::Record => "kayıt bölme",
-            Strategy::Split => "paket bölme",
-            Strategy::DisorderRecord => "sırasız kayıt",
-            Strategy::Disorder => "sırasız paket",
-            Strategy::Oob => "acil bayt",
+            Strategy::Direct => crate::t!("doğrudan", "direct"),
+            Strategy::RecordSplit => crate::t!("kayıt+paket bölme", "record+packet split"),
+            Strategy::Record => crate::t!("kayıt bölme", "record split"),
+            Strategy::Split => crate::t!("paket bölme", "packet split"),
+            Strategy::DisorderRecord => crate::t!("sırasız kayıt", "out-of-order record"),
+            Strategy::Disorder => crate::t!("sırasız paket", "out-of-order packet"),
+            Strategy::Oob => crate::t!("acil bayt", "urgent byte"),
         }
     }
 }

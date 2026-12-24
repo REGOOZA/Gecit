@@ -85,7 +85,7 @@ pub fn handle(sh: Arc<Shared>, mut client: TcpStream) {
     let (mut last_alert, mut partial) = (None, None);
     for (i, &strategy) in order.iter().enumerate() {
         if sh.stop.load(Ordering::Relaxed) { return; }
-        let Some(mut server) = connect(&sh, &host, local.port()) else { crate::log!("{host}: sunucuya bağlanılamadı"); sh.note(&host, Err("Sunucu yanıtsız")); return };
+        let Some(mut server) = connect(&sh, &host, local.port()) else { crate::tlog!("{host}: sunucuya bağlanılamadı", "{host}: couldn't connect to the server"); sh.note(&host, Err(crate::t!("Sunucu yanıtsız", "No response"))); return };
         let patient = (i == 0 && known) || i + 1 == order.len() || !replayable;
         let _ = server.set_read_timeout(Some(Duration::from_secs(if patient { 10 } else { 3 })));
         let got = send_steps(&mut server, &tls::plan(strategy, &first, at)).and_then(|_| server.read(&mut reply));
@@ -93,24 +93,24 @@ pub fn handle(sh: Arc<Shared>, mut client: TcpStream) {
             Ok(n) if n > 0 && !(is_tls && reply[0] == tls::ALERT) => {
                 let mut answer = reply[..n].to_vec();
                 if kind == Kind::Tls12 && !finish_flight(&mut server, &mut answer) {
-                    crate::log!("{host}: {} başarısız, sunucunun cevabı yarıda kesildi", strategy.name());
+                    crate::tlog!("{host}: {} başarısız, sunucunun cevabı yarıda kesildi", "{host}: {} failed, the server's reply was cut off", strategy.name());
                     partial = Some(answer);
                     continue;
                 }
                 sh.learn(&host, kind, strategy);
                 sh.note(&host, Ok(strategy));
-                if client.write_all(&answer).is_ok() && relay(&sh, client, server) { sh.unlearn(&host, kind, strategy); sh.note(&host, Err("Yarıda kesildi")); }
+                if client.write_all(&answer).is_ok() && relay(&sh, client, server) { sh.unlearn(&host, kind, strategy); sh.note(&host, Err(crate::t!("Yarıda kesildi", "Cut off"))); }
                 return;
             }
-            Ok(0) => "bağlantı kapatıldı",
-            Ok(n) => { last_alert = Some(reply[..n].to_vec()); "TLS uyarısı" }
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => "cevap yok",
-            Err(_) => "bağlantı kesildi (RST)",
+            Ok(0) => crate::t!("bağlantı kapatıldı", "connection closed"),
+            Ok(n) => { last_alert = Some(reply[..n].to_vec()); crate::t!("TLS uyarısı", "TLS alert") }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => crate::t!("cevap yok", "no reply"),
+            Err(_) => crate::t!("bağlantı kesildi (RST)", "connection reset (RST)"),
         };
-        crate::log!("{host}: {} başarısız, {why}", strategy.name());
+        crate::tlog!("{host}: {} başarısız, {why}", "{host}: {} failed, {why}", strategy.name());
         if !replayable { break; }
     }
-    sh.note(&host, Err("Açılamadı"));
+    sh.note(&host, Err(crate::t!("Açılamadı", "Couldn't open")));
     if let Some(a) = last_alert.or(partial) { let _ = client.write_all(&a); }
 }
 

@@ -65,24 +65,44 @@ fn b64url(data: &[u8]) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Lookup { Found(Vec<Ipv4Addr>), NoAddress, NotFound, Failed }
 
-const SERVERS: [&str; 4] = ["1.1.1.1", "8.8.8.8", "1.0.0.1", "8.8.4.4"];
+#[derive(Clone, Copy)]
+pub struct Servers { pub doh: [&'static str; 4], pub plain: &'static str }
+impl Default for Servers { fn default() -> Self { SERVERS } }
+const SERVERS: Servers = Servers { doh: ["1.1.1.1", "8.8.8.8", "1.0.0.1", "8.8.4.4"], plain: PLAIN_FALLBACK };
 /// Ayarlar sayfasındaki sıra: `SERVERS` içindeki ilk tercih.
 pub const PROVIDERS: [&str; 2] = ["Cloudflare", "Google"];
 /// DoH da kesilirse: standart dışı portta çalışan, araya girilmeyen DNS.
 const PLAIN_FALLBACK: &str = "77.88.8.8:1253";
 
-pub struct Resolver { http: RwLock<Arc<Http>>, preferred: AtomicUsize, cache: Mutex<HashMap<String, (Instant, Lookup)>>, raw_cache: Mutex<HashMap<Vec<u8>, (Instant, Vec<u8>)>> }
+pub struct Resolver { last_ok: Mutex<Instant>, silent_since: Mutex<Option<Instant>>, renewed: Mutex<Option<Instant>>, servers: RwLock<Servers>, http: RwLock<Arc<Http>>, preferred: AtomicUsize, cache: Mutex<HashMap<String, (Instant, Lookup)>>, raw_cache: Mutex<HashMap<Vec<u8>, (Instant, Vec<u8>)>> }
 
 impl Resolver {
     pub fn new(provider: usize) -> WinResult<Self> {
-        Ok(Self { http: RwLock::new(Arc::new(Http::new(2500)?)), preferred: AtomicUsize::new(provider % PROVIDERS.len()), cache: Mutex::default(), raw_cache: Mutex::default() })
+        Ok(Self { last_ok: Mutex::new(Instant::now()), silent_since: Mutex::default(), renewed: Mutex::default(), servers: RwLock::new(SERVERS), http: RwLock::new(Arc::new(Http::new(2500)?)), preferred: AtomicUsize::new(provider % PROVIDERS.len()), cache: Mutex::default(), raw_cache: Mutex::default() })
     }
 
     /// Ağ gidip gelince eski bağlantılar ölüdür; onları beklemek her soruyu saniyelerce geciktirirdi.
     pub fn reconnect(&self, forget: bool) {
         if let Ok(h) = Http::new(2500) { *self.http.write().unwrap() = Arc::new(h); }
-        if forget { self.cache.lock().unwrap().clear(); self.raw_cache.lock().unwrap().clear(); }
+        if forget { *self.silent_since.lock().unwrap() = None; self.cache.lock().unwrap().clear(); self.raw_cache.lock().unwrap().clear(); }
     }
+    fn heard(&self) { *self.last_ok.lock().unwrap() = Instant::now(); *self.silent_since.lock().unwrap() = None; }
+    fn unheard(&self) {
+        let mut silent = self.silent_since.lock().unwrap();
+        if silent.is_none() { *silent = Some(Instant::now()); crate::tlog!("DNS sunucuları cevap vermiyor", "DNS servers are not responding"); }
+    }
+    /// DNS sunucuları ne zamandır cevap vermiyor? Cevap geliyorsa `None`.
+    pub fn silent_for(&self) -> Option<Duration> { self.silent_since.lock().unwrap().map(|t| t.elapsed()) }
+    /// Zaman aşımı, eldeki bağlantının öldüğünü gösterebilir (ör. telefonun interneti gidip gelince);
+    /// sıradaki soru yeni bağlantıyla sorulur.
+    fn renew(&self) {
+        let mut last = self.renewed.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) { return; }
+        *last = Some(Instant::now());
+        self.reconnect(false);
+    }
+    /// Kopuk hattı denemek için (examples/dayan.rs).
+    pub fn set_servers(&self, s: Servers) { *self.servers.write().unwrap() = s; }
     pub fn prefer(&self, provider: usize) { self.preferred.store(provider % PROVIDERS.len(), Ordering::Relaxed); }
 
     /// Önbellekli ham sorgu; cevabın kimliği soruya uydurulur.
@@ -109,22 +129,25 @@ impl Resolver {
     pub fn raw(&self, query: &[u8]) -> Option<Vec<u8>> {
         let path = format!("/dns-query?dns={}", b64url(query));
         let first = self.preferred.load(Ordering::Relaxed);
-        let http = self.http.read().unwrap().clone();
-        for i in 0..SERVERS.len() {
-            let idx = (first + i) % SERVERS.len();
-            match http.get(SERVERS[idx], &path, Some("application/dns-message")) {
-                Ok((200, body)) if body.len() >= 12 => { self.preferred.store(idx, Ordering::Relaxed); return Some(body); }
-                Ok((code, _)) => crate::log!("DNS {}: HTTP {code}", SERVERS[idx]),
-                Err(e) => crate::log!("DNS {}: {e:?}", SERVERS[idx]),
+        let servers = *self.servers.read().unwrap();
+        // Kopukluk sürerken her soru günlüğe yazılmaz.
+        let asked = Instant::now();
+        let quiet = self.silent_since.lock().unwrap().is_some();
+        for i in 0..servers.doh.len() {
+            let http = self.http.read().unwrap().clone();
+            let idx = (first + i) % servers.doh.len();
+            match http.get(servers.doh[idx], &path, Some("application/dns-message")) {
+                Ok((200, body)) if body.len() >= 12 => { self.preferred.store(idx, Ordering::Relaxed); self.heard(); return Some(body); }
+                Ok((code, _)) => crate::log!("DNS {}: HTTP {code}", servers.doh[idx]),
+                Err(e) => { if !quiet { crate::log!("DNS {}: {:?}", servers.doh[idx], e.code()); } self.renew(); }
+            }
+            // İki ayrı sunucu sustu ve bu arada başka hiçbir soruya da cevap gelmedi.
+            if i == 1 && *self.last_ok.lock().unwrap() < asked { self.unheard();
             }
         }
-        let s = UdpSocket::bind("0.0.0.0:0").ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-        s.connect(PLAIN_FALLBACK).ok()?;
-        s.send(query).ok()?;
-        let mut buf = [0u8; 4096];
-        let n = s.recv(&mut buf).ok()?;
-        Some(buf[..n].to_vec())
+        let r = plain(servers.plain, query);
+        if r.is_some() { self.heard(); } else { self.unheard(); }
+        r
     }
 
     pub fn lookup(&self, host: &str) -> Lookup {
@@ -141,6 +164,16 @@ impl Resolver {
         self.cache.lock().unwrap().insert(host.into(), (Instant::now() + Duration::from_secs(ttl as u64), result.clone()));
         result
     }
+}
+
+fn plain(server: &str, query: &[u8]) -> Option<Vec<u8>> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.connect(server).ok()?;
+    s.send(query).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = s.recv(&mut buf).ok()?;
+    Some(buf[..n].to_vec())
 }
 
 /// Engelleme sayfası ve yerel adresler geçerli cevap sayılmaz.

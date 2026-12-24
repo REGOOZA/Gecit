@@ -89,7 +89,7 @@ fn gate(sh: &Shared, host: &str, qtype: u16, q: &[u8], qend: usize) -> Vec<u8> {
             Lookup::Found(_) => respond(q, qend, 0, Some(sh.assign_ip(host))),
             Lookup::NoAddress => respond(q, qend, 0, None),
             Lookup::NotFound => respond(q, qend, 3, None),
-            Lookup::Failed => { crate::log!("{host}: adres bulunamadı"); respond(q, qend, 2, None) }
+            Lookup::Failed => { crate::tlog!("{host}: adres bulunamadı", "{host}: address not found"); respond(q, qend, 2, None) }
         },
         // IPv6 ve HTTP/3 ipuçları geçidin etrafından dolaşırdı; "yok" deyince uygulamalar A kaydına döner.
         TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB => respond(q, qend, 0, None),
@@ -102,7 +102,7 @@ fn system(sh: &Shared, q: &[u8]) -> Option<Vec<u8>> {
     sh.detector.system_dns().into_iter().take(3).find_map(|s| detect::udp_query(s, q, Duration::from_millis(1500)))
 }
 
-fn answer(sh: &Shared, q: &[u8]) -> Option<Vec<u8>> {
+fn answer(sh: &Arc<Shared>, q: &[u8]) -> Option<Vec<u8>> {
     let (host, qtype, qend) = parse_question(q)?;
     let route = sh.matcher.read().unwrap().route(&host);
     Some(match route {
@@ -110,11 +110,17 @@ fn answer(sh: &Shared, q: &[u8]) -> Option<Vec<u8>> {
         Route::Leave => system(sh, q).or_else(|| sh.resolver.raw_cached(q)).unwrap_or_else(|| respond(q, qend, 2, None)),
         Route::Detect if matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB) => {
             // İki soru aynı anda sorulur, toplam süre yavaş olanınki kadardır.
-            let (blocked, real) = std::thread::scope(|s| {
-                let real = s.spawn(|| sh.resolver.raw_cached(q));
-                (sh.detector.is_blocked(&host, &sh.resolver), real.join().ok().flatten())
-            });
-            if blocked { gate(sh, &host, qtype, q, qend) } else { real.or_else(|| system(sh, q)).unwrap_or_else(|| respond(q, qend, 2, None)) }
+            let (tx, real) = std::sync::mpsc::channel();
+            let (sh2, q2) = (sh.clone(), q.to_vec());
+            crate::engine::spawn("dns-gercek", move || { let _ = tx.send(sh2.resolver.raw_cached(&q2)); });
+            if sh.detector.is_blocked(&host, &sh.resolver) { gate(sh, &host, qtype, q, qend) }
+            else {
+                // Şifreli DNS susarsa engelsiz siteler onu beklemez, Windows'un kendi DNS'i kullanılır.
+                real.recv_timeout(Duration::from_millis(1200)).ok().flatten()
+                    .or_else(|| system(sh, q).filter(|r| !sh.detector.is_block_page(r)))
+                    .or_else(|| real.recv_timeout(Duration::from_secs(8)).ok().flatten())
+                    .unwrap_or_else(|| respond(q, qend, 2, None))
+            }
         }
         Route::Detect => sh.resolver.raw_cached(q).or_else(|| system(sh, q)).unwrap_or_else(|| respond(q, qend, 2, None)),
     })
@@ -132,11 +138,14 @@ fn fit_udp(q: &[u8], r: Vec<u8>) -> Vec<u8> {
 
 pub fn serve(sh: Arc<Shared>, sock: UdpSocket) {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(300)));
+    let sock = Arc::new(sock);
     let mut buf = [0u8; 4096];
     while !sh.stop.load(Ordering::Relaxed) {
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-        let (q, sh, Ok(out)) = (buf[..n].to_vec(), sh.clone(), sock.try_clone()) else { continue };
-        crate::engine::spawn("dns", move || if let Some(r) = answer(&sh, &q) { let _ = out.send_to(&fit_udp(&q, r), from); });
+        let (q, sh) = (buf[..n].to_vec(), sh.clone());
+        // Cevap bekleyen sorgu portu elinde tutmaz: hat koptuğunda kapatıp açınca port meşgul kalırdı.
+        let out = Arc::downgrade(&sock);
+        crate::engine::spawn("dns", move || if let Some(r) = answer(&sh, &q) && let Some(out) = out.upgrade() { let _ = out.send_to(&fit_udp(&q, r), from); });
     }
 }
 
