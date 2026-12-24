@@ -1,0 +1,37 @@
+[package]
+name = "gecit"
+version = "1.0.0"
+edition = "2024"
+description = "Discord ve Roblox için sürücüsüz, alan adı bazlı DPI geçidi"
+repository = "https://github.com/REGOOZA/Gecit"
+rust-version = "1.88"
+
+[lib]
+name = "gecit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "Gecit"
+path = "src/main.rs"
+test = false # yönetici izni bildirimi yüzünden test olarak çalıştırılamaz
+
+[dependencies]
+windows-numerics = "0.3"
+windows = { version = "0.62", features = [
+  "Win32_Foundation", "Win32_Security",
+  "Win32_Networking_WinSock", "Win32_Networking_WinHttp",
+  "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+  "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry",
+  "Win32_System_Services", "Win32_System_Threading",
+  "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

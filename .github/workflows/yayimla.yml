@@ -1,0 +1,24 @@
+name: Yayımla
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  derle:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --lib --locked
+      - run: cargo build --release --bins --locked
+      - name: Sürümü oluştur
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Copy-Item target/release/Gecit.exe .
+          $h = (Get-FileHash Gecit.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  Gecit.exe" | Out-File Gecit.exe.sha256 -Encoding ascii
+          "``Gecit.exe`` dosyasını indirip aç, kurulum sorusuna Evet de. Ayrıntılar [README](https://github.com/${{ github.repository }}#kurulum) sayfasında.`n`nSHA-256: ``$h``" | Out-File not.md -Encoding utf8
+          gh release create $env:GITHUB_REF_NAME Gecit.exe Gecit.exe.sha256 --title "Geçit $($env:GITHUB_REF_NAME.TrimStart('v'))" --notes-file not.md
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
