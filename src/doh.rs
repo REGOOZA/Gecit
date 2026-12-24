@@ -3,7 +3,7 @@ use crate::dns;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinHttp::*;
@@ -71,13 +71,18 @@ pub const PROVIDERS: [&str; 2] = ["Cloudflare", "Google"];
 /// DoH da kesilirse: standart dışı portta çalışan, araya girilmeyen DNS.
 const PLAIN_FALLBACK: &str = "77.88.8.8:1253";
 
-pub struct Resolver { http: Http, preferred: AtomicUsize, cache: Mutex<HashMap<String, (Instant, Lookup)>>, raw_cache: Mutex<HashMap<Vec<u8>, (Instant, Vec<u8>)>> }
+pub struct Resolver { http: RwLock<Arc<Http>>, preferred: AtomicUsize, cache: Mutex<HashMap<String, (Instant, Lookup)>>, raw_cache: Mutex<HashMap<Vec<u8>, (Instant, Vec<u8>)>> }
 
 impl Resolver {
     pub fn new(provider: usize) -> WinResult<Self> {
-        Ok(Self { http: Http::new(2500)?, preferred: AtomicUsize::new(provider % PROVIDERS.len()), cache: Mutex::default(), raw_cache: Mutex::default() })
+        Ok(Self { http: RwLock::new(Arc::new(Http::new(2500)?)), preferred: AtomicUsize::new(provider % PROVIDERS.len()), cache: Mutex::default(), raw_cache: Mutex::default() })
     }
 
+    /// Ağ gidip gelince eski bağlantılar ölüdür; onları beklemek her soruyu saniyelerce geciktirirdi.
+    pub fn reconnect(&self, forget: bool) {
+        if let Ok(h) = Http::new(2500) { *self.http.write().unwrap() = Arc::new(h); }
+        if forget { self.cache.lock().unwrap().clear(); self.raw_cache.lock().unwrap().clear(); }
+    }
     pub fn prefer(&self, provider: usize) { self.preferred.store(provider % PROVIDERS.len(), Ordering::Relaxed); }
 
     /// Önbellekli ham sorgu; cevabın kimliği soruya uydurulur.
@@ -104,9 +109,10 @@ impl Resolver {
     pub fn raw(&self, query: &[u8]) -> Option<Vec<u8>> {
         let path = format!("/dns-query?dns={}", b64url(query));
         let first = self.preferred.load(Ordering::Relaxed);
+        let http = self.http.read().unwrap().clone();
         for i in 0..SERVERS.len() {
             let idx = (first + i) % SERVERS.len();
-            match self.http.get(SERVERS[idx], &path, Some("application/dns-message")) {
+            match http.get(SERVERS[idx], &path, Some("application/dns-message")) {
                 Ok((200, body)) if body.len() >= 12 => { self.preferred.store(idx, Ordering::Relaxed); return Some(body); }
                 Ok((code, _)) => crate::log!("DNS {}: HTTP {code}", SERVERS[idx]),
                 Err(e) => crate::log!("DNS {}: {e:?}", SERVERS[idx]),

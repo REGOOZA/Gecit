@@ -2,13 +2,13 @@
 1 ICON "gecit.ico"
 1 24 "gecit.manifest"
 1 VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
 BEGIN
   BLOCK "StringFileInfo" BEGIN BLOCK "041F04B0" BEGIN
     VALUE "FileDescription", "Geçit"
     VALUE "ProductName", "Geçit"
-    VALUE "FileVersion", "1.0.1"
+    VALUE "FileVersion", "1.1.0"
     VALUE "OriginalFilename", "Gecit.exe"
   END END
   BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x041F, 1200 END

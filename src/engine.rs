@@ -2,9 +2,9 @@
 use crate::detect::Detector;
 use crate::doh::Resolver;
 use crate::domains::{self, Matcher, Route};
-use crate::tls::Strategy;
+use crate::tls::{Kind, Strategy};
 use crate::{dns, proxy, win};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,16 +42,28 @@ impl Pool {
     }
 }
 
+/// Etkinlik sayfasının bir satırı.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Event { pub host: String, pub result: Result<Strategy, &'static str>, pub count: u32 }
+
 pub struct Shared {
+    /// En son bağlanan en başta. Yalnızca bellekte tutulur.
+    events: Mutex<Vec<Event>>,
     pub matcher: RwLock<Matcher>,
     pub resolver: Arc<Resolver>,
     pub detector: Arc<Detector>,
     pub bytes: AtomicU64,
     pub stop: AtomicBool,
+    /// Her ağ değişiminde artar; arayüz kontrolleri yeniler.
+    pub net_changes: AtomicU64,
+    /// Yerel adresler kayboldu, motor baştan kurulmalı.
+    pub needs_restart: AtomicBool,
+    system: bool,
     pool: Mutex<Pool>,
-    /// Düz HTTP ve TLS ayrı öğrenilir; birinde işe yarayan ötekinde yavaş olabilir.
-    learned: Mutex<HashMap<(String, bool), Strategy>>,
-    best: Mutex<Strategy>,
+    learned: Mutex<HashMap<(String, Kind), Strategy>>,
+    /// Cevap getirip sonra yarıda kesilen yöntemler; en sona bırakılır.
+    broken: Mutex<HashSet<(String, Kind, Strategy)>>,
+    best: Mutex<HashMap<Kind, Strategy>>,
     conns: Mutex<HashMap<u64, (TcpStream, TcpStream)>>,
     next_id: AtomicU64,
 }
@@ -65,21 +77,56 @@ impl Shared {
         self.pool.lock().unwrap().by_host.iter().find(|(_, v)| IpAddr::V4(v.0) == ip).map(|(h, _)| h.clone())
     }
     /// Denenecek yöntemler ve ilkinin bu alan adında daha önce işe yarayıp yaramadığı.
-    pub fn strategies(&self, host: &str, tls: bool) -> (Vec<Strategy>, bool) {
-        let learned = self.learned.lock().unwrap().get(&(host.to_string(), tls)).copied();
+    pub fn strategies(&self, host: &str, kind: Kind) -> (Vec<Strategy>, bool) {
+        let learned = self.learned.lock().unwrap().get(&(host.to_string(), kind)).copied();
         let mut order: Vec<Strategy> = learned.into_iter().collect();
         if domains::direct_first(host) { order.push(Strategy::Direct); }
-        order.push(*self.best.lock().unwrap());
+        order.extend(self.best.lock().unwrap().get(&kind));
         order.extend(Strategy::DESYNC);
         order.push(Strategy::Direct);
         let mut seen = Vec::new();
         order.retain(|s| !seen.contains(s) && { seen.push(*s); true });
+        let broken = self.broken.lock().unwrap();
+        order.sort_by_key(|s| broken.contains(&(host.to_string(), kind, *s)));
         (order, learned.is_some())
     }
-    pub fn learn(&self, host: &str, tls: bool, s: Strategy) {
-        if self.learned.lock().unwrap().insert((host.into(), tls), s) != Some(s) { crate::log!("{host}: açıldı ({})", s.name()); }
-        if tls && s != Strategy::Direct { *self.best.lock().unwrap() = s; }
+    pub fn learn(&self, host: &str, kind: Kind, s: Strategy) {
+        if self.learned.lock().unwrap().insert((host.into(), kind), s) != Some(s) { crate::log!("{host}: açıldı ({}, {kind:?})", s.name()); }
+        if s != Strategy::Direct { self.best.lock().unwrap().insert(kind, s); }
     }
+    /// Sunucudan cevap geldi ama bağlantı el sıkışma bitmeden kesildi.
+    pub fn unlearn(&self, host: &str, kind: Kind, s: Strategy) {
+        crate::log!("{host}: {} yarıda kesildi ({kind:?}), sıradaki yöntem denenecek", s.name());
+        let mut broken = self.broken.lock().unwrap();
+        broken.insert((host.into(), kind, s));
+        // Hepsi elendiyse sorun yöntemde değildir (zayıf hat olabilir): baştan başla.
+        if broken.iter().filter(|b| b.0 == host && b.1 == kind).count() > Strategy::DESYNC.len() { broken.retain(|b| b.0 != host || b.1 != kind); }
+        self.learned.lock().unwrap().remove(&(host.to_string(), kind));
+        let mut best = self.best.lock().unwrap();
+        if best.get(&kind) == Some(&s) { best.remove(&kind); }
+    }
+    fn close_connections(&self) {
+        for (a, b) in self.conns.lock().unwrap().values() { let _ = a.shutdown(Shutdown::Both); let _ = b.shutdown(Shutdown::Both); }
+    }
+    /// Uykudan uyanıldı ya da başka bir ağa geçildi: eski ağda öğrenilen her şey geçersizdir.
+    fn network_changed(&self) {
+        self.learned.lock().unwrap().clear();
+        self.broken.lock().unwrap().clear();
+        self.best.lock().unwrap().clear();
+        self.resolver.reconnect(true);
+        // Ölü bağlantılar kapanınca uygulamalar zaman aşımını beklemeden yeniden bağlanır.
+        self.close_connections();
+        self.detector.network_changed();
+        if self.system { win::refresh_dns(); }
+        self.net_changes.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn note(&self, host: &str, result: Result<Strategy, &'static str>) {
+        let mut ev = self.events.lock().unwrap();
+        let count = ev.iter().position(|e| e.host == host).map_or(0, |i| ev.remove(i).count) + 1;
+        ev.insert(0, Event { host: host.into(), result, count });
+        ev.truncate(200);
+    }
+    pub fn events(&self) -> Vec<Event> { self.events.lock().unwrap().clone() }
     pub fn register(&self, a: &TcpStream, b: &TcpStream) -> Option<u64> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.conns.lock().unwrap().insert(id, (a.try_clone().ok()?, b.try_clone().ok()?));
@@ -136,10 +183,11 @@ impl Engine {
         let tcp = TcpListener::bind((DNS_IP, 53)).map_err(|e| undo(format!("DNS portu açılamadı ({e})")))?;
         let resolver = Resolver::new(provider).map_err(|e| undo(format!("DNS istemcisi açılamadı ({e})")))?;
         let shared = Arc::new(Shared {
-            matcher: RwLock::new(matcher.clone()), resolver: Arc::new(resolver), detector: Arc::default(), bytes: AtomicU64::new(0), stop: AtomicBool::new(false),
+            matcher: RwLock::new(matcher.clone()), events: Mutex::default(), resolver: Arc::new(resolver), detector: Arc::default(), bytes: AtomicU64::new(0), stop: AtomicBool::new(false), net_changes: AtomicU64::new(0), needs_restart: AtomicBool::new(false), system,
             pool: Mutex::new(Pool { general: general.to_vec(), alt: alt.to_vec(), by_host: HashMap::new() }),
-            learned: Mutex::default(), best: Mutex::new(Strategy::DESYNC[0]), conns: Mutex::default(), next_id: AtomicU64::new(0),
+            learned: Mutex::default(), broken: Mutex::default(), best: Mutex::default(), conns: Mutex::default(), next_id: AtomicU64::new(0),
         });
+        if system { shared.detector.load(win::data_dir().join("bulunan.txt")); }
         let (a, b, c, d) = (shared.clone(), shared.clone(), shared.clone(), shared.clone());
         let threads = [spawn("kabul", move || accept_loop(a, listeners)), spawn("dns", move || dns::serve(b, sock)), spawn("dns-tcp", move || dns::serve_tcp(c, tcp)), spawn("ag", move || watch_network(d))].into_iter().flatten().collect();
         let mut engine = Engine { shared, threads, addresses, system };
@@ -161,21 +209,64 @@ impl Engine {
         if self.shared.stop.swap(true, Ordering::SeqCst) { return; }
         // Önce DNS kuralı kalkar: yeni bağlantılar kapanan geçide yönelmesin.
         if self.system { win::remove_dns_rules(); }
-        for (a, b) in self.shared.conns.lock().unwrap().values() { let _ = a.shutdown(Shutdown::Both); let _ = b.shutdown(Shutdown::Both); }
+        self.shared.close_connections();
         for t in self.threads.drain(..) { let _ = t.join(); }
+        if self.system { win::remove_dns_rules(); } // izleyici tam o sırada yeniden yazmış olabilir
         win::remove_addresses(&self.addresses);
         crate::log!("geçit kapandı");
     }
 }
 impl Drop for Engine { fn drop(&mut self) { self.stop(); } }
 
-/// Wi-Fi değişince operatör DNS bilgisi yenilenir.
+/// İnternete çıkılan yerel adres; bağlantı yoksa `None`. Paket göndermez.
+fn outgoing_ip() -> Option<IpAddr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("1.1.1.1:53").ok()?;
+    s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+}
+
+/// Bir önceki ve şimdiki ağa bakıp ne yapılacağını söyler.
+#[derive(PartialEq, Debug)]
+enum Change { None, Back, New }
+type Net = (IpAddr, Vec<Ipv4Addr>);
+fn compare(last: &Option<Net>, now: &Net, was_offline: bool, slept: bool) -> Change {
+    match last {
+        Some(l) if l != now || slept => Change::New,
+        Some(_) if was_offline => Change::Back,
+        _ => Change::None,
+    }
+}
+
+/// Ağ değişimini, uykuyu ve başka programların sildiği ayarları izler.
 fn watch_network(sh: Arc<Shared>) {
+    let probe_ip = sh.pool.lock().unwrap().general[0];
+    let now_net = || outgoing_ip().map(|ip| (ip, win::dns_servers().1));
+    let mut last = now_net();
+    let (mut offline, mut calibrated, mut tick) = (last.is_none(), Instant::now(), Instant::now());
     sh.detector.calibrate();
-    let mut last = Instant::now();
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
-        if last.elapsed() > Duration::from_secs(15) { sh.detector.calibrate(); last = Instant::now(); }
+        let gap = tick.elapsed();
+        if gap < Duration::from_secs(2) { continue; }
+        tick = Instant::now();
+        if sh.system {
+            if !sh.matcher.read().unwrap().rule_names().is_empty() && !win::dns_rules_ok() && !sh.stop.load(Ordering::SeqCst) {
+                crate::log!("DNS kuralı silinmiş, yeniden yazılıyor");
+                let names = sh.matcher.read().unwrap().rule_names();
+                if let Err(e) = win::set_dns_rules(&names, DNS_IP) { crate::log!("DNS kuralı yazılamadı: {}", e.message()); }
+            }
+            if UdpSocket::bind((probe_ip, 0)).is_err() && !sh.needs_restart.swap(true, Ordering::SeqCst) { crate::log!("yerel adresler silinmiş, geçit yeniden kurulacak"); }
+        }
+        let Some(now) = now_net() else { if !offline { crate::log!("internet bağlantısı yok"); } offline = true; continue };
+        match compare(&last, &now, offline, gap > Duration::from_secs(10)) {
+            Change::New => { crate::log!("ağ değişti ya da bilgisayar uyandı, bağlantılar yenileniyor"); sh.network_changed(); calibrated = Instant::now(); }
+            Change::Back => { crate::log!("internet geri geldi"); sh.resolver.reconnect(false); }
+            Change::None => {}
+        }
+        if last.is_none() { sh.net_changes.fetch_add(1, Ordering::SeqCst); }
+        (last, offline) = (Some(now), false);
+        if calibrated.elapsed() > Duration::from_secs(15) { sh.detector.calibrate(); calibrated = Instant::now(); }
+        tick = Instant::now(); // ölçümlerin kendi süresi uyku sayılmasın
     }
 }
 
@@ -202,6 +293,17 @@ fn accept_loop(sh: Arc<Shared>, listeners: Vec<TcpListener>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn network_changes_are_told_apart() {
+        let net = |a: u8| (IpAddr::from([172, 20, 10, a]), vec![Ipv4Addr::new(172, 20, 10, 1)]);
+        let old = Some(net(2));
+        assert_eq!(compare(&old, &net(2), false, false), Change::None);
+        assert_eq!(compare(&old, &net(2), true, false), Change::Back);
+        assert_eq!(compare(&old, &net(2), false, true), Change::New);
+        assert_eq!(compare(&old, &net(3), true, false), Change::New);
+        assert_eq!(compare(&old, &(old.clone().unwrap().0, vec![]), false, false), Change::New);
+        assert_eq!(compare(&None, &net(2), true, false), Change::None);
+    }
     #[test]
     fn pool_gives_distinct_addresses_and_recycles_oldest() {
         let ip = |n| Ipv4Addr::new(192, 0, 2, n);

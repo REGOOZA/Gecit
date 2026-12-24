@@ -63,6 +63,12 @@ pub fn set_dns_rules(names: &[String], server: Ipv4Addr) -> Result<()> {
     Ok(())
 }
 
+/// Kural yerinde ve etkin mi? Sonradan grup ilkesi (ör. bir VPN) eklenirse yerel kurallar yok sayılır.
+pub fn dns_rules_ok() -> bool {
+    let ours = |k: &Key| subkeys(k).iter().any(|n| n.starts_with(RULE_PREFIX));
+    match open(NRPT_POLICY).filter(|k| !subkeys(k).is_empty()) { Some(k) => ours(&k), None => open(NRPT_LOCAL).is_some_and(|k| ours(&k)) }
+}
+
 fn clear_rules() -> bool {
     let mut any = false;
     for k in [NRPT_LOCAL, NRPT_POLICY].into_iter().filter_map(open) {
@@ -130,9 +136,11 @@ fn schtasks(args: &[&str]) -> bool {
     std::process::Command::new("schtasks").args(args).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success())
 }
 pub fn autostart_enabled() -> bool { schtasks(&["/Query", "/TN", TASK]) }
-/// Zamanlanmış görev: her açılışta yönetici onayı sormadan başlar.
+/// Güncelleme sırasında eski kopya geri açılmasın.
+pub fn pause_autostart() { schtasks(&["/Change", "/TN", TASK, "/DISABLE"]); }
+/// 7/24 görevi: oturum açılınca yönetici onayı sormadan başlar, kapanırsa bir dakika içinde yeniden açılır.
 pub fn set_autostart(on: bool) -> std::result::Result<(), String> {
-    if !on { return if schtasks(&["/Delete", "/TN", TASK, "/F"]) { Ok(()) } else { Err("Otomatik başlatma kaldırılamadı".into()) }; }
+    if !on { return if schtasks(&["/Delete", "/TN", TASK, "/F"]) { Ok(()) } else { Err("7/24 çalışma kaldırılamadı".into()) }; }
     set_autostart_for(&std::env::current_exe().map_err(|e| e.to_string())?)
 }
 pub fn set_autostart_for(exe: &std::path::Path) -> std::result::Result<(), String> {
@@ -142,17 +150,34 @@ pub fn set_autostart_for(exe: &std::path::Path) -> std::result::Result<(), Strin
     let user = esc(format!("{}\\{}", var("USERDOMAIN"), var("USERNAME")));
     let xml = format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
+<TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2026-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
 <Principals><Principal id="A"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
 <Actions Context="A"><Exec><Command>{exe}</Command><Arguments>--tepsi</Arguments></Exec></Actions></Task>"#);
+    if create_task(TASK, &xml) { Ok(()) } else { Err("7/24 çalışma kurulamadı".into()) }
+}
+fn create_task(name: &str, xml: &str) -> bool {
     let path = data_dir().join("gorev.xml");
     let bytes: Vec<u8> = [0xff, 0xfe].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    let ok = schtasks(&["/Create", "/TN", TASK, "/XML", &path.to_string_lossy(), "/F"]);
+    let ok = std::fs::write(&path, bytes).is_ok() && schtasks(&["/Create", "/TN", name, "/XML", &path.to_string_lossy(), "/F"]);
     let _ = std::fs::remove_file(&path);
-    if ok { Ok(()) } else { Err("Otomatik başlatma ayarlanamadı".into()) }
+    ok
 }
+const CLEAN_TASK: &str = "Gecit-Temizlik";
+/// Elektrik kesilir ya da Windows "hızlı başlatma" ile açılırsa DNS kuralı geride kalabilir ve interneti bozar.
+/// Bu görev her oturum açılışında, geçit çalışmıyorsa kalıntıyı siler.
+pub fn set_cleanup_task(exe: Option<&std::path::Path>) -> bool {
+    let Some(exe) = exe else { return schtasks(&["/Delete", "/TN", CLEAN_TASK, "/F"]) };
+    let exe = exe.display().to_string().replace('&', "&amp;");
+    create_task(CLEAN_TASK, &format!(r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
+<Principals><Principal id="A"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT2M</ExecutionTimeLimit><Priority>4</Priority></Settings>
+<Actions Context="A"><Exec><Command>{exe}</Command><Arguments>--temizle</Arguments></Exec></Actions></Task>"#))
+}
+
 
 /// Etkin ağlardaki DNS sunucuları: (şu an kullanılan, operatörün/modemin DHCP ile verdiği)
 pub fn dns_servers() -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
@@ -212,3 +237,23 @@ pub fn register_app(exe: &std::path::Path, size_kb: u32) -> Result<()> {
     Ok(())
 }
 pub fn unregister_app() { unsafe { let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, UNINSTALL); } }
+
+/// Aynı işi yapan başka bir program açıksa adı. İkisi birlikte açıkken hangisinin çalıştığı anlaşılmaz.
+pub fn other_tool() -> Option<&'static str> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    const TOOLS: [(&str, &str); 6] = [("ciadpi.exe", "ByeDPI"), ("proxifyre.exe", "ProxiFyre"), ("goodbyedpi.exe", "GoodbyeDPI"), ("winws.exe", "Zapret"), ("winws2.exe", "Zapret"), ("byedpi.exe", "ByeDPI")];
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = None;
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more && found.is_none() {
+            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_ascii_lowercase();
+            found = TOOLS.iter().find(|t| t.0 == name).map(|t| t.1);
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snap);
+        found
+    }
+}

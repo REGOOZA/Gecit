@@ -4,13 +4,13 @@
 use crate::doh::Lookup;
 use crate::domains;
 use crate::engine::{Shared, spawn};
-use crate::tls::{self, Step};
+use crate::tls::{self, Kind, Step};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::windows::io::AsRawSocket;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinSock::{IPPROTO_TCP, MSG_OOB, SO_KEEPALIVE, SOCKET, SOL_SOCKET, TCP_KEEPIDLE, send, setsockopt};
 
 const MAX_FIRST: usize = 32 * 1024;
@@ -69,7 +69,8 @@ pub fn handle(sh: Arc<Shared>, mut client: TcpStream) {
     tune(&client);
     let first = read_first(&mut client);
     if first.is_empty() { return; }
-    let is_tls = first[0] == tls::HANDSHAKE;
+    let kind = tls::kind(&first);
+    let is_tls = kind != Kind::Http;
     let named = if is_tls { tls::find_sni(&first) } else { tls::find_http_host(&first) }
         .filter(|(_, n)| sh.gated(n));
     let (host, at) = match named {
@@ -79,19 +80,26 @@ pub fn handle(sh: Arc<Shared>, mut client: TcpStream) {
     // Aynı isteği ikinci kez göndermek yalnızca TLS ClientHello ve GET/HEAD için zararsızdır.
     let replayable = is_tls || first.starts_with(b"GET ") || first.starts_with(b"HEAD ");
 
-    let (order, known) = sh.strategies(&host, is_tls);
+    let (order, known) = sh.strategies(&host, kind);
     let mut reply = vec![0u8; 16 * 1024];
-    let mut last_alert = None;
+    let (mut last_alert, mut partial) = (None, None);
     for (i, &strategy) in order.iter().enumerate() {
         if sh.stop.load(Ordering::Relaxed) { return; }
-        let Some(mut server) = connect(&sh, &host, local.port()) else { crate::log!("{host}: sunucuya bağlanılamadı"); return };
+        let Some(mut server) = connect(&sh, &host, local.port()) else { crate::log!("{host}: sunucuya bağlanılamadı"); sh.note(&host, Err("Sunucu yanıtsız")); return };
         let patient = (i == 0 && known) || i + 1 == order.len() || !replayable;
         let _ = server.set_read_timeout(Some(Duration::from_secs(if patient { 10 } else { 3 })));
         let got = send_steps(&mut server, &tls::plan(strategy, &first, at)).and_then(|_| server.read(&mut reply));
         let why = match got {
             Ok(n) if n > 0 && !(is_tls && reply[0] == tls::ALERT) => {
-                sh.learn(&host, is_tls, strategy);
-                if client.write_all(&reply[..n]).is_ok() { relay(&sh, client, server); }
+                let mut answer = reply[..n].to_vec();
+                if kind == Kind::Tls12 && !finish_flight(&mut server, &mut answer) {
+                    crate::log!("{host}: {} başarısız, sunucunun cevabı yarıda kesildi", strategy.name());
+                    partial = Some(answer);
+                    continue;
+                }
+                sh.learn(&host, kind, strategy);
+                sh.note(&host, Ok(strategy));
+                if client.write_all(&answer).is_ok() && relay(&sh, client, server) { sh.unlearn(&host, kind, strategy); sh.note(&host, Err("Yarıda kesildi")); }
                 return;
             }
             Ok(0) => "bağlantı kapatıldı",
@@ -100,33 +108,50 @@ pub fn handle(sh: Arc<Shared>, mut client: TcpStream) {
             Err(_) => "bağlantı kesildi (RST)",
         };
         crate::log!("{host}: {} başarısız, {why}", strategy.name());
-        if !replayable { return; }
+        if !replayable { break; }
     }
-    if let Some(a) = last_alert { let _ = client.write_all(&a); }
+    sh.note(&host, Err("Açılamadı"));
+    if let Some(a) = last_alert.or(partial) { let _ = client.write_all(&a); }
 }
 
-fn pump(sh: &Shared, mut from: TcpStream, mut to: TcpStream) {
+/// TLS 1.2'de sunucunun ilk cevabını sonuna kadar okur. İstemciye henüz bir şey verilmediği için
+/// yarıda kesilirse başka yöntem denenebilir.
+pub fn finish_flight(server: &mut TcpStream, got: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 16 * 1024];
+    while !tls::server_flight_done(got) && got.len() < 256 * 1024 {
+        match server.read(&mut chunk) { Ok(n) if n > 0 => got.extend_from_slice(&chunk[..n]), _ => return false }
+    }
+    true
+}
+
+/// Aktarılan bayt sayısını ve bağlantının karşıdan sıfırlanıp sıfırlanmadığını verir.
+fn pump(sh: &Shared, mut from: TcpStream, mut to: TcpStream) -> (u64, bool) {
     let mut buf = vec![0u8; 64 * 1024];
+    let (mut total, mut reset) = (0, false);
     loop {
         match from.read(&mut buf) {
-            Ok(0) => { let _ = to.shutdown(Shutdown::Write); return; }
-            Ok(n) => { sh.bytes.fetch_add(n as u64, Ordering::Relaxed); if to.write_all(&buf[..n]).is_err() { break } }
+            Ok(0) => { let _ = to.shutdown(Shutdown::Write); return (total, false); }
+            Ok(n) => { total += n as u64; sh.bytes.fetch_add(n as u64, Ordering::Relaxed); if to.write_all(&buf[..n]).is_err() { break } }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(e) => { reset = e.kind() == ErrorKind::ConnectionReset; break }
         }
     }
     let _ = from.shutdown(Shutdown::Both);
     let _ = to.shutdown(Shutdown::Both);
+    (total, reset)
 }
 
-fn relay(sh: &Arc<Shared>, client: TcpStream, server: TcpStream) {
+/// `true`: sunucu tarafı daha veri akmadan sıfırlandı, yani yöntem yetmedi.
+fn relay(sh: &Arc<Shared>, client: TcpStream, server: TcpStream) -> bool {
+    let start = Instant::now();
     let _ = client.set_read_timeout(None);
     let _ = server.set_read_timeout(None);
-    let (Ok(c2), Ok(s2)) = (client.try_clone(), server.try_clone()) else { return };
-    let Some(id) = sh.register(&client, &server) else { return };
+    let (Ok(c2), Ok(s2)) = (client.try_clone(), server.try_clone()) else { return false };
+    let Some(id) = sh.register(&client, &server) else { return false };
     let sh2 = sh.clone();
-    let up = spawn("yukari", move || pump(&sh2, c2, s2));
-    pump(sh, server, client);
+    let up = spawn("yukari", move || { pump(&sh2, c2, s2); });
+    let (down, reset) = pump(sh, server, client);
     if let Some(t) = up { let _ = t.join(); }
     sh.unregister(id);
+    reset && down < 512 && start.elapsed() < Duration::from_secs(5) && !sh.stop.load(Ordering::Relaxed)
 }

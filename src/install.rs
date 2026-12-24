@@ -38,6 +38,8 @@ fn make_shortcut() -> windows::core::Result<()> {
 }
 
 pub fn install() -> Result<(), String> {
+    let always_on = win::autostart_enabled();
+    if always_on { win::pause_autostart(); }
     ui::quit_existing_and_wait();
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir()).map_err(|e| format!("Klasör oluşturulamadı ({e})"))?;
@@ -51,7 +53,8 @@ pub fn install() -> Result<(), String> {
     let size = copied.map_err(|e| format!("Dosya kopyalanamadı ({e})"))?;
     make_shortcut().map_err(|e| format!("Kısayol oluşturulamadı ({})", e.message()))?;
     win::register_app(&exe(), size as u32 / 1024).map_err(|e| format!("Kurulum kaydı yazılamadı ({})", e.message()))?;
-    if win::autostart_enabled() { win::set_autostart_for(&exe())?; }
+    if !win::set_cleanup_task(Some(&exe())) { return Err("Açılış temizliği kurulamadı".into()); }
+    if always_on { win::set_autostart_for(&exe())?; }
     Ok(())
 }
 
@@ -75,13 +78,14 @@ pub fn offer() -> bool {
 
 pub fn uninstall(quiet: bool) {
     if !quiet && ask("Geçit ve ayarları bu bilgisayardan kaldırılsın mı?", MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    if win::autostart_enabled() { let _ = win::set_autostart(false); }
+    win::set_cleanup_task(None);
     ui::quit_existing_and_wait();
     win::cleanup();
-    if win::autostart_enabled() { let _ = win::set_autostart(false); }
     let _ = std::fs::remove_file(shortcut());
     win::unregister_app();
     let data = win::data_dir();
-    for f in ["ayarlar.txt", "gunluk.txt"] { let _ = std::fs::remove_file(data.join(f)); }
+    for f in ["ayarlar.txt", "gunluk.txt", "bulunan.txt"] { let _ = std::fs::remove_file(data.join(f)); }
     let _ = std::fs::remove_dir(data); // yalnızca boşsa silinir
     if !quiet { ask("Geçit kaldırıldı.", MB_ICONINFORMATION); }
     // Çalışan exe kendini silemez; kapandıktan hemen sonra silinir. rmdir yalnızca boş klasörü siler.

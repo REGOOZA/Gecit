@@ -87,15 +87,21 @@ pub fn normalize(input: &str) -> Option<String> {
 
 const GENERIC_SLD: &[&str] = &["com", "net", "org", "gov", "edu", "co", "gen", "bel", "web", "k12", "ac"];
 
-/// SNI içinde kesilecek yer: asıl alan adının ortası ("disc|ord.com").
-pub fn split_offset(host: &str) -> usize {
+/// Alt adlar atılınca kalan site adı ("a.b.ornek.com.tr" -> "ornek.com.tr").
+pub fn site(host: &str) -> &str {
     let labels: Vec<&str> = host.split('.').collect();
     let n = labels.len();
     let mut idx = n.saturating_sub(2);
     if n >= 3 && labels[n - 1].len() == 2 && GENERIC_SLD.contains(&labels[n - 2]) { idx = n - 3; }
-    let start: usize = labels[..idx].iter().map(|l| l.len() + 1).sum();
-    (start + labels[idx].len() / 2).max(1)
+    &host[labels[..idx].iter().map(|l| l.len() + 1).sum()..]
 }
+
+/// SNI içinde kesilecek yer: asıl alan adının ortası ("disc|ord.com").
+pub fn split_offset(host: &str) -> usize {
+    let s = site(host);
+    (host.len() - s.len() + s.split('.').next().map_or(0, str::len) / 2).max(1)
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -124,6 +130,10 @@ mod tests {
         assert_eq!(normalize("*.site.net:443").as_deref(), Some("site.net"));
         assert_eq!(normalize("site.com.tr").as_deref(), Some("site.com.tr"));
         for bad in ["", "ornek", "com.tr", "a b.com", "1.2.3.4", "-x.com", "çay.com"] { assert_eq!(normalize(bad), None, "{bad}"); }
+    }
+    #[test]
+    fn finds_site_name() {
+        for (h, s) in [("a.b.ornek.com.tr", "ornek.com.tr"), ("www.ornek.com", "ornek.com"), ("ornek.com", "ornek.com"), ("yerel", "yerel")] { assert_eq!(site(h), s); }
     }
     #[test]
     fn splits_inside_registered_name() {

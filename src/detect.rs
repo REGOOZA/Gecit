@@ -1,17 +1,18 @@
 //! Bir sitenin engelli olup olmadığını anlar. "Tüm bilgisayar" modu ve Test sayfası kullanır.
 //!
-//! Asıl işaret operatörün DNS'idir: engelli sitelerde gerçek adres yerine hep aynı uyarı
-//! sayfasını verir. Bu soru şifreli DNS sorgusuyla aynı anda sorulduğu için bekletmez.
+//! İki tür engel var. Bazı sitelerde operatörün DNS'i gerçek adres yerine uyarı sayfasını verir.
+//! Bazılarında DNS doğrudur ama bağlantı site adı görülünce kesilir; bunu yalnızca denemek gösterir.
 use crate::dns;
 use crate::doh::{Lookup, Resolver};
 use crate::domains;
 use crate::proxy;
-use crate::tls::{self, Strategy};
+use crate::tls::{self, Kind, Strategy};
 use crate::win;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub fn udp_query(server: Ipv4Addr, msg: &[u8], timeout: Duration) -> Option<Vec<u8>> {
@@ -33,7 +34,24 @@ fn ask(server: Ipv4Addr, host: &str, ms: u64) -> Option<Vec<Ipv4Addr>> {
 struct Network { current: Vec<Ipv4Addr>, isp: Vec<Ipv4Addr>, block_pages: Vec<Ipv4Addr>, checked: Option<Instant> }
 
 #[derive(Default)]
-pub struct Detector { net: Mutex<Network>, verdicts: Mutex<HashMap<String, (bool, Instant)>> }
+pub struct Detector {
+    net: Mutex<Network>,
+    verdicts: Mutex<HashMap<String, (bool, Instant)>>,
+    /// Şu anda denenen adlar; aynı sitenin eşzamanlı soruları tek sonucu bekler.
+    /// Değer: doğrudan bağlantı kesildi, yani büyük olasılıkla engelli.
+    pending: Mutex<HashMap<String, bool>>, done: Condvar,
+    /// Bulunan engelli siteler sonraki açılış için burada durur. Engelsizler yazılmaz.
+    file: OnceLock<PathBuf>,
+}
+
+/// İlk kez görülen sitede sonucun en çok beklendiği süre.
+const HOLD: Duration = Duration::from_millis(350);
+/// Kopma görüldüyse kesin sonuç bu süreye kadar beklenir; yoksa ilk açılış hata verirdi.
+const HOLD_SUSPECT: Duration = Duration::from_millis(2500);
+
+/// Sonucun kaydedileceği ad: sitenin kendisi engelliyse alt adları da engellidir.
+fn scope(host: &str) -> &str { let site = domains::site(host); if host.strip_prefix("www.") == Some(site) { site } else { host } }
+
 
 const BTK: Ipv4Addr = Ipv4Addr::new(195, 175, 254, 2);
 
@@ -61,24 +79,44 @@ impl Detector {
         // Cevap alınamadıysa bir sonraki turda yeniden dene.
         n.checked = (!pages_empty).then(Instant::now);
     }
+    /// Başka bir ağa geçildi: engeller operatöre göre değişir. Engelli bulunanlar kalır, geçit onları her ağda açar.
+    pub fn network_changed(&self) {
+        self.verdicts.lock().unwrap().retain(|_, v| v.0);
+        *self.net.lock().unwrap() = Network::default();
+        self.calibrate();
+    }
     pub fn system_dns(&self) -> Vec<Ipv4Addr> { let n = self.net.lock().unwrap(); n.current.iter().chain(&n.isp).copied().collect() }
 
-    /// Operatör DNS'ine göre engelli mi? Bu ağda DNS işareti yoksa `None`.
-    fn isp_says_blocked(&self, host: &str) -> Option<bool> {
-        let (server, pages) = { let n = self.net.lock().unwrap(); (*n.isp.first()?, n.block_pages.clone()) };
-        let ips = ask(server, host, 350)?;
-        if ips.iter().any(|ip| pages.contains(ip) || *ip == BTK) { return Some(true); }
-        (!pages.is_empty()).then_some(false)
+    /// Operatör DNS'inin cevabı: (engelli mi, adresler). Bu ağda DNS işareti yoksa ilki `None`.
+    fn isp_answer(&self, host: &str) -> (Option<bool>, Vec<Ipv4Addr>) {
+        let (Some(server), pages) = ({ let n = self.net.lock().unwrap(); (n.isp.first().copied(), n.block_pages.clone()) }) else { return (None, vec![]) };
+        let Some(ips) = ask(server, host, 350) else { return (None, vec![]) };
+        if ips.iter().any(|ip| pages.contains(ip) || *ip == BTK) { return (Some(true), vec![]); }
+        ((!pages.is_empty()).then_some(false), ips)
     }
 
-    pub fn known(&self, host: &str) -> Option<bool> { self.verdicts.lock().unwrap().get(host).filter(|v| v.1 > Instant::now()).map(|v| v.0) }
-    pub fn remember(&self, host: &str, blocked: bool) { self.remember_for(host, blocked, if blocked { 86400 } else { 3600 }) }
-    fn remember_for(&self, host: &str, blocked: bool, secs: u64) {
-        let mut v = self.verdicts.lock().unwrap();
-        if v.len() > 5000 { v.retain(|_, x| x.0); }
-        if v.insert(host.into(), (blocked, Instant::now() + Duration::from_secs(secs))).is_none_or(|o| !o.0) && blocked {
-            crate::log!("{host}: engelli bulundu, geçide alındı");
+    /// Önceki açılışlarda bulunan engelli siteleri yükler.
+    pub fn load(&self, file: PathBuf) {
+        let until = Instant::now() + Duration::from_secs(86400);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        self.verdicts.lock().unwrap().extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).take(2000).map(|l| (l.to_string(), (true, until))));
+        let _ = self.file.set(file);
+    }
+    pub fn known(&self, host: &str) -> Option<bool> {
+        let v = self.verdicts.lock().unwrap();
+        let get = |h: &str| v.get(h).filter(|v| v.1 > Instant::now()).map(|v| v.0);
+        if get(domains::site(host)) == Some(true) { return Some(true); }
+        get(scope(host))
+    }
+    fn remember(&self, key: &str, blocked: bool, secs: u64) {
+        {
+            let mut v = self.verdicts.lock().unwrap();
+            if v.len() > 5000 { v.retain(|_, x| x.0); }
+            let old = v.insert(key.into(), (blocked, Instant::now() + Duration::from_secs(secs))).is_some_and(|o| o.0);
+            if old == blocked { return; }
         }
+        if blocked { crate::log!("{key}: engelli bulundu, geçide alındı"); }
+        if let Some(f) = self.file.get() { let _ = std::fs::write(f, self.found().join("\n")); }
     }
     pub fn found(&self) -> Vec<String> {
         let mut l: Vec<_> = self.verdicts.lock().unwrap().iter().filter(|(_, v)| v.0).map(|(h, _)| h.clone()).collect();
@@ -88,18 +126,40 @@ impl Detector {
 
     pub fn is_blocked(self: &Arc<Self>, host: &str, resolver: &Arc<Resolver>) -> bool {
         if let Some(b) = self.known(host) { return b; }
-        if let Some(b) = self.isp_says_blocked(host) { self.remember(host, b); return b; }
-        // İşaret yok: siteyi bekletmeden doğrudan bırak, arka planda gerçekten dene.
-        self.remember_for(host, false, 60);
-        let (me, resolver, host) = (self.clone(), resolver.clone(), host.to_string());
-        crate::engine::spawn("yokla", move || {
-            let Lookup::Found(ips) = resolver.lookup(&host) else { return };
-            if direct(ips[0], &host) == Attempt::Cut && Strategy::DESYNC.iter().any(|s| attempt(ips[0], &host, *s) == Attempt::Open) {
-                me.remember(&host, true);
-                win::refresh_dns();
+        let key = scope(host).to_string();
+        // Site daha önce denendiyse yeni alt adları bekletmeden arka planda denenir.
+        let hold = key == domains::site(host) || self.verdicts.lock().unwrap().get(domains::site(host)).is_none();
+        let first = { let mut p = self.pending.lock().unwrap(); !p.contains_key(&key) && p.insert(key.clone(), false).is_none() };
+        if first {
+            let (me, resolver, host, key) = (self.clone(), resolver.clone(), host.to_string(), key.clone());
+            let started = Instant::now();
+            crate::engine::spawn("yokla", move || {
+                let (says, mut ips) = me.isp_answer(&host);
+                if says != Some(true) && ips.is_empty() && let Lookup::Found(v) = resolver.lookup(&host) { ips = v; }
+                let blocked = says == Some(true) || ips.first().is_some_and(|ip| direct(*ip, &host) == Attempt::Cut && {
+                    me.pending.lock().unwrap().insert(key.clone(), true);
+                    me.done.notify_all();
+                    // Site adı gizlenince açılıyorsa sorun sunucuda değil, engeldedir.
+                    Strategy::DESYNC.iter().any(|s| attempt(*ip, &host, *s, Kind::Tls13) == Attempt::Open)
+                });
+                me.remember(&key, blocked, 86400);
+                let site = domains::site(&host).to_string();
+                if site != key { me.verdicts.lock().unwrap().entry(site).or_insert((false, Instant::now())); }
+                me.pending.lock().unwrap().remove(&key);
+                me.done.notify_all();
+                // Cevap çoktan verildiyse Windows eski adresi unutsun.
+                if blocked && (!hold || started.elapsed() > HOLD_SUSPECT) { win::refresh_dns(); }
+            });
+        }
+        if hold {
+            let start = Instant::now();
+            let mut p = self.pending.lock().unwrap();
+            while let Some(&suspect) = p.get(&key) {
+                let Some(left) = (if suspect { HOLD_SUSPECT } else { HOLD }).checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else { break };
+                p = self.done.wait_timeout(p, left).unwrap().0;
             }
-        });
-        false
+        }
+        self.known(host) == Some(true)
     }
 }
 
@@ -107,35 +167,48 @@ impl Detector {
 pub enum Attempt { Open, Cut, Unreachable }
 
 /// Tek bir TLS denemesi. Sunucudan gelen her cevap, yolun açık olduğunu gösterir.
-pub fn attempt(ip: Ipv4Addr, host: &str, s: Strategy) -> Attempt {
+pub fn attempt(ip: Ipv4Addr, host: &str, s: Strategy, kind: Kind) -> Attempt {
     let Ok(mut c) = TcpStream::connect_timeout(&SocketAddr::from((ip, 443)), Duration::from_millis(2500)) else { return Attempt::Unreachable };
     let _ = c.set_nodelay(true);
     let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
-    let msg = tls::hello(host);
+    let msg = tls::hello(host, kind);
     let at = tls::find_sni(&msg).map_or(0, |(p, n)| p + domains::split_offset(&n));
-    let mut b = [0u8; 64];
-    match proxy::send_steps(&mut c, &tls::plan(s, &msg, at)).and_then(|_| c.read(&mut b)) { Ok(n) if n > 0 => Attempt::Open, _ => Attempt::Cut }
+    let mut b = [0u8; 4096];
+    match proxy::send_steps(&mut c, &tls::plan(s, &msg, at)).and_then(|_| c.read(&mut b)) {
+        Ok(n) if n > 0 && (kind != Kind::Tls12 || proxy::finish_flight(&mut c, &mut b[..n].to_vec())) => Attempt::Open,
+        _ => Attempt::Cut,
+    }
 }
 
-/// Zayıf hatta tek bir kayıp engel sanılmasın diye olumsuz sonuç ikinci denemeyle doğrulanır.
+/// Zayıf hatta kaybolan bir paket engel sanılmasın diye cevapsız kalan deneme tekrarlanır.
 fn direct(ip: Ipv4Addr, host: &str) -> Attempt {
-    match attempt(ip, host, Strategy::Direct) { Attempt::Cut => attempt(ip, host, Strategy::Direct), a => a }
+    let t = Instant::now();
+    match attempt(ip, host, Strategy::Direct, Kind::Tls13) { Attempt::Cut if t.elapsed() > Duration::from_secs(2) => attempt(ip, host, Strategy::Direct, Kind::Tls13), a => a }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Report { pub host: String, pub dns: Option<bool>, pub direct: Option<Attempt>, pub gate: Option<Strategy> }
+pub struct Report { pub host: String, pub dns: Option<bool>, pub direct: Option<Attempt>, pub gate: Option<Strategy>,
+    /// Aynı yöntem TLS 1.2 kullanan eski tür uygulamalarda da sonuna kadar gidiyor mu?
+    pub apps: bool }
 impl Report { pub fn blocked(&self) -> bool { self.dns == Some(true) || (self.direct == Some(Attempt::Cut) && self.gate.is_some()) } }
 
 /// Test sayfası: geçit kapalıyken de çalışır.
 pub fn diagnose(host: &str) -> Report {
-    let mut r = Report { host: host.into(), dns: None, direct: None, gate: None };
+    let mut r = Report { host: host.into(), dns: None, direct: None, gate: None, apps: false };
     let d = Detector::default();
     d.calibrate();
-    r.dns = d.isp_says_blocked(host);
+    r.dns = d.isp_answer(host).0;
     let Ok(resolver) = Resolver::new(0) else { return r };
     let Lookup::Found(ips) = resolver.lookup(host) else { return r };
     r.direct = Some(direct(ips[0], host));
-    if r.direct != Some(Attempt::Unreachable) { r.gate = Strategy::DESYNC.into_iter().find(|s| attempt(ips[0], host, *s) == Attempt::Open); }
+    if r.direct != Some(Attempt::Unreachable) { 
+        // Hem tarayıcıların hem eski tür bağlantı kuran uygulamaların geçebildiği yöntem tercih edilir.
+        let works = |s: &Strategy, k| attempt(ips[0], host, *s, k) == Attempt::Open;
+        let open: Vec<_> = Strategy::DESYNC.into_iter().filter(|s| works(s, Kind::Tls13)).collect();
+        let both = open.iter().find(|s| works(s, Kind::Tls12)).copied();
+        r.apps = both.is_some();
+        r.gate = both.or(open.first().copied());
+    }
     r
 }
 
@@ -151,4 +224,35 @@ pub fn latency(host: Option<&str>) -> Option<(u32, u32)> {
     }).collect();
     t.sort();
     Some((*t.get(t.len() / 2)?, *t.last()?))
+}
+
+/// Uygulamaların izlediği yoldan (Windows DNS'i, sonra geçit) TLS 1.2 el sıkışması dener.
+pub fn app_path_open(host: &str) -> bool {
+    use std::io::Write;
+    use std::net::ToSocketAddrs;
+    let Some(to) = (host, 443).to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) else { return false };
+    let Ok(mut c) = TcpStream::connect_timeout(&to, Duration::from_secs(4)) else { return false };
+    let _ = c.set_read_timeout(Some(Duration::from_secs(12)));
+    c.write_all(&tls::hello(host, Kind::Tls12)).is_ok() && { let mut got = vec![]; proxy::finish_flight(&mut c, &mut got) && got.first() == Some(&tls::HANDSHAKE) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn verdicts_cover_subdomains_and_survive_restart() {
+        let file = std::env::temp_dir().join(format!("gecit-test-{}.txt", std::process::id()));
+        let d = Detector::default();
+        d.load(file.clone());
+        d.remember(scope("www.engelli.com"), true, 60);
+        d.remember("tek.barindirma.com", true, 60);
+        d.remember("temiz.com", false, 60);
+        assert_eq!(d.known("cdn.engelli.com"), Some(true));
+        assert_eq!(d.known("baska.barindirma.com"), None);
+        assert_eq!(d.known("www.temiz.com"), Some(false));
+        let again = Detector::default();
+        again.load(file.clone());
+        let _ = std::fs::remove_file(file);
+        assert_eq!(again.found(), ["engelli.com", "tek.barindirma.com"]);
+    }
 }

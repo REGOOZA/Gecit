@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::doh::Http;
 use crate::domains::normalize;
 use crate::detect::{self, Attempt};
-use crate::engine::{Engine, Shared};
+use crate::engine::{Engine, Event, Shared};
 use crate::win;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -63,7 +63,7 @@ enum Cmd { Start(Config), Update(Config), Repair(Option<Config>), Stop, Quit }
 #[derive(Clone, Default)]
 struct TestState { running: bool, report: Option<detect::Report>, measuring: bool, latency: [Option<Option<(u32, u32)>>; 3] }
 
-struct Link { state: Mutex<State>, test: Mutex<TestState>, shared: Mutex<Option<Arc<Shared>>>, hwnd: AtomicIsize, generation: AtomicU64 }
+struct Link { notice: Mutex<Option<String>>, newer: Mutex<Option<String>>, state: Mutex<State>, test: Mutex<TestState>, shared: Mutex<Option<Arc<Shared>>>, hwnd: AtomicIsize, generation: AtomicU64 }
 impl Link {
     fn set(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.state.lock().unwrap());
@@ -74,7 +74,10 @@ impl Link {
 
 fn check_discord(h: &Http) -> Health {
     match h.get("discord.com", "/api/v10/gateway", None) {
-        Ok((200, b)) if b.windows(15).any(|w| w == b"gateway.discord") => Health::Good,
+        Ok((200, b)) if b.windows(15).any(|w| w == b"gateway.discord") => {
+            // Masaüstü uygulamasının güncelleyicisi tarayıcılardan farklı bağlanır; ayrıca denenir.
+            if detect::app_path_open("updates.discord.com") { Health::Good } else { Health::Bad("Site açık, uygulama bağlanamıyor") }
+        }
         Ok(_) => Health::Bad("Beklenmeyen cevap geldi"),
         Err(e) => { crate::log!("Discord kontrolü: {e:?}"); Health::Bad("Ulaşılamıyor, yeniden denenecek") }
     }
@@ -94,7 +97,7 @@ fn probe(link: Arc<Link>, mut cfg: Config) {
     let run = |want: bool, check: fn(&Http) -> Health, put: fn(&mut State, Health)| {
         let link = link.clone();
         if want { crate::engine::spawn("kontrol", move || {
-            for wait in [0u64, 4, 10, 20, 40, 60, 60, 60, 120, 120] {
+            for wait in [0u64, 4, 10, 20, 40, 60].into_iter().chain(std::iter::repeat(120)) {
                 std::thread::sleep(Duration::from_secs(wait));
                 if link.generation.load(Ordering::SeqCst) != my { return; }
                 let r = Http::new(12000).map_or(Health::Bad("Kontrol edilemedi"), |h| check(&h));
@@ -111,15 +114,46 @@ fn probe(link: Arc<Link>, mut cfg: Config) {
 fn worker(rx: Receiver<Cmd>, link: Arc<Link>, system: bool) {
     let mut engine: Option<Engine> = None;
     let mut pending = None;
+    // Açık kalması istenen ayar; geçit kendi kendine düşerse bununla yeniden kurulur.
+    let mut want: Option<Config> = None;
+    let (mut fails, mut retry_at, mut seen) = (0u32, Instant::now(), 0);
     loop {
-        let cmd = match pending.take() { Some(c) => c, None => match rx.recv() { Ok(c) => c, Err(_) => break } };
+        let cmd = match pending.take() {
+            Some(c) => c,
+            None => match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    let Some(cfg) = want.clone() else { continue };
+                    match &engine {
+                        // Windows açılırken ağ bileşenleri hazır olmayabilir.
+                        None if fails > 0 && Instant::now() >= retry_at => Cmd::Start(cfg),
+                        Some(e) if e.shared.needs_restart.load(Ordering::SeqCst) => Cmd::Repair(Some(cfg)),
+                        Some(e) => {
+                            let n = e.shared.net_changes.load(Ordering::SeqCst);
+                            if n != seen { seen = n; probe(link.clone(), cfg); }
+                            continue;
+                        }
+                        None => continue,
+                    }
+                }
+            },
+        };
+        match &cmd { Cmd::Start(c) => want = Some(c.clone()), Cmd::Update(c) if want.is_some() => want = Some(c.clone()), Cmd::Repair(c) => want = c.clone(), Cmd::Stop | Cmd::Quit => { want = None; fails = 0; } _ => {} }
+
         match cmd {
             Cmd::Start(cfg) => {
                 if engine.is_some() { continue; }
                 link.set(|s| { s.phase = Phase::Busy; s.error = None; });
                 match Engine::start(cfg.matcher(), cfg.provider, system) {
-                    Ok(e) => { *link.shared.lock().unwrap() = Some(e.shared.clone()); engine = Some(e); link.set(|s| s.phase = Phase::On); probe(link.clone(), cfg); }
-                    Err(e) => { crate::log!("başlatılamadı: {e}"); link.set(|s| { s.phase = Phase::Off; s.error = Some(e); }); }
+                    Ok(e) => { *link.shared.lock().unwrap() = Some(e.shared.clone()); engine = Some(e); fails = 0; seen = 0; link.set(|s| s.phase = Phase::On); probe(link.clone(), cfg); }
+                    Err(e) => {
+                        fails += 1;
+                        let wait = (fails as u64 * 3).min(30);
+                        retry_at = Instant::now() + Duration::from_secs(wait);
+                        crate::log!("başlatılamadı: {e}; {wait} sn sonra yeniden denenecek");
+                        let e = format!("{e}. Yeniden denenecek.");
+                        link.set(|s| { s.phase = Phase::Off; s.error = Some(e); }); }
                 }
             }
             Cmd::Update(mut cfg) => {
@@ -161,11 +195,23 @@ fn worker(rx: Receiver<Cmd>, link: Arc<Link>, system: bool) {
 // ---------------------------------------------------------------- pencere
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Hit { Tab(Page), Power, Scope(bool), Discord, Roblox, Seg(usize), Field, Action, AddTested, Measure, Remove(usize), Provider(usize), Autostart, Repair, Log }
+enum Hit { Tab(Page), Power, Scope(bool), Discord, Roblox, Seg(usize), Field, Action, AddTested, Measure, Remove(usize), Provider(usize), Autostart, Repair, Log, Newer, Uninstall }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Page { Gate, Sites, Test, Settings }
-const PAGES: [(Page, &str); 4] = [(Page::Gate, "Geçit"), (Page::Sites, "Siteler"), (Page::Test, "Test"), (Page::Settings, "Ayarlar")];
-fn tab_rect(i: usize) -> D2D_RECT_F { let w = W / 4.0; rect(i as f32 * w, TABS, (i + 1) as f32 * w, H) }
+enum Page { Gate, Sites, Activity, Test, Settings }
+const RELEASES: &str = "https://github.com/REGOOZA/Gecit/releases/latest";
+/// "1.10.0" > "1.9.2"
+fn is_newer(tag: &str, mine: &str) -> bool {
+    let v = |s: &str| -> Option<Vec<u32>> { s.trim_start_matches('v').split('.').map(|p| p.parse().ok()).collect() };
+    matches!((v(tag), v(mine)), (Some(a), Some(b)) if a > b)
+}
+fn latest_tag() -> Option<String> {
+    let (code, body) = Http::new(12000).ok()?.get("api.github.com", "/repos/REGOOZA/Gecit/releases/latest", Some("application/vnd.github+json")).ok()?;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let rest = text.split_once("\"tag_name\"")?.1.split('"').nth(1)?.to_string();
+    (code == 200).then_some(rest)
+}
+const PAGES: [(Page, &str); 5] = [(Page::Gate, "Geçit"), (Page::Sites, "Siteler"), (Page::Activity, "Etkinlik"), (Page::Test, "Test"), (Page::Settings, "Ayarlar")];
+fn tab_rect(i: usize) -> D2D_RECT_F { let w = W / PAGES.len() as f32; rect(i as f32 * w, TABS, (i + 1) as f32 * w, H) }
 fn seg_rect(i: usize, n: usize, y: f32) -> D2D_RECT_F { let w = (W - 40.0) / n as f32; rect(20.0 + i as f32 * w, y, 20.0 + (i + 1) as f32 * w, y + 36.0) }
 fn size(b: u64) -> String { let mb = b as f64 / 1e6; if mb < 1000.0 { format!("{mb:.0} MB") } else { format!("{:.1} GB", mb / 1000.0).replace('.', ",") } }
 
@@ -173,10 +219,10 @@ fn size(b: u64) -> String { let mb = b as f64 / 1e6; if mb < 1000.0 { format!("{
 struct Fonts { heading: IDWriteTextFormat, title: IDWriteTextFormat, body: IDWriteTextFormat, strong: IDWriteTextFormat, small: IDWriteTextFormat, small_center: IDWriteTextFormat, button: IDWriteTextFormat }
 
 struct App {
-    hwnd: HWND, edit: HWND, dpi: Cell<f32>, system: bool,
+    hwnd: HWND, edit: HWND, dpi: Cell<f32>,
     link: Arc<Link>, tx: Sender<Cmd>, worker: RefCell<Option<std::thread::JoinHandle<()>>>,
     cfg: RefCell<Config>, cfg_path: Option<PathBuf>,
-    page: Cell<Page>, seg: Cell<usize>, found: RefCell<Vec<String>>,
+    page: Cell<Page>, seg: Cell<usize>, found: RefCell<Vec<String>>, events: RefCell<Vec<Event>>, other: Cell<Option<&'static str>>, polls: Cell<u32>,
     autostart: Cell<bool>, note: RefCell<Option<String>>, scroll: Cell<f32>,
     hover: Cell<Option<Hit>>, focus: Cell<Option<Hit>>, pressed: Cell<Option<Hit>>,
     // Anahtar konumları (0..1): güç, Discord, Roblox, otomatik başlatma
@@ -195,7 +241,8 @@ impl App {
     fn phase(&self) -> Phase { self.link.state.lock().unwrap().phase }
     fn redraw(&self) { unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); } }
     fn save(&self) { if let Some(p) = &self.cfg_path { self.cfg.borrow().save(p); } }
-    fn max_scroll(&self) -> f32 { (self.sites().len() as f32 * ROW - (LIST_BOTTOM - self.list_top())).max(0.0) }
+    fn rows(&self) -> usize { match self.page.get() { Page::Sites => self.sites().len(), Page::Activity => self.events.borrow().len(), _ => 0 } }
+    fn max_scroll(&self) -> f32 { (self.rows() as f32 * ROW - (LIST_BOTTOM - self.list_top())).max(0.0) }
 
     fn areas(&self) -> Vec<(Hit, D2D_RECT_F)> {
         let mut v = vec![];
@@ -209,12 +256,13 @@ impl App {
                 v.extend((0..3).map(|i| (Hit::Seg(i), seg_rect(i, 3, 60.0))));
                 if self.seg.get() < 2 {
                     v.extend([(Hit::Field, rect(20.0, 150.0, 276.0, 188.0)), (Hit::Action, rect(284.0, 150.0, W - 20.0, 188.0))]);
-                    for i in 0..self.sites().len() {
-                        let y = self.list_top() + i as f32 * ROW - self.scroll.get();
-                        if y + ROW / 2.0 > self.list_top() && y + ROW / 2.0 < LIST_BOTTOM { v.push((Hit::Remove(i), rect(W - 90.0, y + 2.0, W - 20.0, y + ROW - 2.0))); }
-                    }
+                }
+                for i in 0..self.sites().len() {
+                    let y = self.list_top() + i as f32 * ROW - self.scroll.get();
+                    if y + ROW / 2.0 > self.list_top() && y + ROW / 2.0 < LIST_BOTTOM { v.push((Hit::Remove(i), rect(W - 90.0, y + 2.0, W - 20.0, y + ROW - 2.0))); }
                 }
             }
+            Page::Activity => {}
             Page::Test => {
                 v.extend([(Hit::Field, rect(20.0, 84.0, 276.0, 122.0)), (Hit::Action, rect(284.0, 84.0, W - 20.0, 122.0))]);
                 let t = self.link.test.lock().unwrap();
@@ -222,8 +270,8 @@ impl App {
                 v.push((Hit::Measure, rect(284.0, 314.0, W - 20.0, 350.0)));
             }
             Page::Settings => v.extend([
-                (Hit::Autostart, rect(20.0, 62.0, W - 20.0, 130.0)), (Hit::Provider(0), seg_rect(0, 2, 184.0)), (Hit::Provider(1), seg_rect(1, 2, 184.0)),
-                (Hit::Repair, rect(20.0, 348.0, 184.0, 386.0)), (Hit::Log, rect(196.0, 348.0, W - 20.0, 386.0)),
+                (Hit::Autostart, rect(W - 112.0, 78.0, W - 36.0, 114.0)), (Hit::Provider(0), seg_rect(0, 2, 184.0)), (Hit::Provider(1), seg_rect(1, 2, 184.0)),
+                (Hit::Repair, rect(20.0, 348.0, 184.0, 386.0)), (Hit::Log, rect(196.0, 348.0, W - 20.0, 386.0)), (Hit::Newer, rect(20.0, 446.0, 184.0, 484.0)), (Hit::Uninstall, rect(196.0, 446.0, W - 20.0, 484.0)),
             ]),
         }
         v.extend(PAGES.iter().enumerate().map(|(i, p)| (Hit::Tab(p.0), tab_rect(i))));
@@ -285,6 +333,17 @@ impl App {
             Hit::Action => self.submit(),
             Hit::AddTested => { let host = self.link.test.lock().unwrap().report.as_ref().map(|r| r.host.clone()); if let Some(h) = host { self.add_site(h); } }
             Hit::Measure => self.measure(),
+            // Bulunan bir site: geçitten çıkar, bir daha alma.
+            Hit::Remove(i) if self.seg.get() == 2 => {
+                let host = self.found.borrow().get(i).cloned();
+                if let Some(h) = host {
+                    { let mut c = self.cfg.borrow_mut(); c.extra.retain(|x| *x != h); if !c.exclude.contains(&h) { c.exclude.push(h.clone()); } }
+                    self.found.borrow_mut().remove(i);
+                    self.scroll.set(self.scroll.get().min(self.max_scroll()));
+                    self.focus.set(None);
+                    self.changed();
+                }
+            }
             Hit::Remove(i) => {
                 {
                     let mut c = self.cfg.borrow_mut();
@@ -296,15 +355,46 @@ impl App {
                 self.changed();
             }
             Hit::Provider(i) => { self.cfg.borrow_mut().provider = i; self.changed(); }
-            Hit::Autostart => if self.system {
-                match win::set_autostart(!self.autostart.get()) { Ok(()) => { self.autostart.set(!self.autostart.get()); self.note.replace(None); } Err(e) => { self.note.replace(Some(e)); } }
-            },
+            // Yönetici yetkisiyle çalışan görev yalnızca Program Files'taki kopyayı göstermeli.
+            Hit::Autostart | Hit::Uninstall if !crate::install::is_installed_copy() => { self.note.replace(Some("Önce Geçit'i kur: dosyayı yeniden açıp soruya Evet de.".into())); }
+            Hit::Autostart => {
+                let on = !self.autostart.get();
+                match win::set_autostart(on) {
+                    Ok(()) => {
+                        self.autostart.set(on);
+                        self.note.replace(Some(if on { "7/24 çalışma kuruldu." } else { "7/24 çalışma kaldırıldı. Geçit şimdilik açık kalır." }.into()));
+                        if on && self.phase() == Phase::Off { self.power(); }
+                    }
+                    Err(e) => { self.note.replace(Some(e)); }
+                }
+            }
+            Hit::Uninstall => if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).arg("--kaldir").spawn(); },
+
             Hit::Repair => if self.phase() != Phase::Busy {
                 let on = self.phase() == Phase::On;
                 self.link.set(|s| s.phase = Phase::Busy);
                 let _ = self.tx.send(Cmd::Repair(on.then(|| self.cfg.borrow().clone())));
                 self.note.replace(Some("Geçit ayarları temizlendi.".into()));
             },
+            Hit::Newer => {
+                if self.link.newer.lock().unwrap().is_some() {
+                    // Gezgin üzerinden: tarayıcı yönetici yetkisiyle açılmasın.
+                    unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), &HSTRING::from(RELEASES), PCWSTR::null(), SW_SHOWNORMAL); }
+                    return;
+                }
+                self.note.replace(Some("Bakılıyor".into()));
+                let link = self.link.clone();
+                crate::engine::spawn("surum", move || {
+                    let mine = env!("CARGO_PKG_VERSION");
+                    let text = match latest_tag() {
+                        Some(t) if is_newer(&t, mine) => { let s = format!("Yeni sürüm var: {}", t.trim_start_matches('v')); *link.newer.lock().unwrap() = Some(t); s }
+                        Some(_) => "En güncel sürümü kullanıyorsun.".into(),
+                        None => "Sürüm bilgisi alınamadı. Bağlantını kontrol edip yeniden dene.".into(),
+                    };
+                    *link.notice.lock().unwrap() = Some(text);
+                    link.set(|_| {});
+                });
+            }
             Hit::Log => unsafe { ShellExecuteW(None, w!("open"), w!("notepad.exe"), &HSTRING::from(format!("\"{}\"", win::data_dir().join("gunluk.txt").display())), PCWSTR::null(), SW_SHOWNORMAL); },
         }
         self.wake();
@@ -363,14 +453,14 @@ impl App {
     }
 
     fn draw(&self, c: &Canvas) -> Result<()> {
-        match self.page.get() { Page::Gate => self.draw_gate(c)?, Page::Sites => self.draw_sites(c), Page::Test => self.draw_test(c)?, Page::Settings => self.draw_settings(c) }
+        match self.page.get() { Page::Gate => self.draw_gate(c)?, Page::Sites => self.draw_sites(c), Page::Activity => self.draw_activity(c), Page::Test => self.draw_test(c)?, Page::Settings => self.draw_settings(c) }
         // Alt sekmeler
         c.fill_round(rect(0.0, TABS, W, H), 0.0, CARD);
         for (i, (p, name)) in PAGES.iter().enumerate() {
             let r = tab_rect(i);
             let here = self.page.get() == *p;
             c.text(name, &self.fonts.button, r, if here || self.hot(Hit::Tab(*p)) { TEXT } else { MUTED });
-            if here { c.fill_round(rect(r.left + 26.0, TABS, r.right - 26.0, TABS + 2.5), 1.0, ON); }
+            if here { c.fill_round(rect(r.left + 18.0, TABS, r.right - 18.0, TABS + 2.5), 1.0, ON); }
             self.ring(c, Hit::Tab(*p), rect(r.left + 6.0, r.top + 7.0, r.right - 6.0, r.bottom - 7.0), 6.0);
         }
         Ok(())
@@ -455,6 +545,9 @@ impl App {
                 self.ring(c, h, rect(W - 78.0, y + 18.0, W - 36.0, y + 42.0), 12.0);
             }
         }
+        if let Some(o) = self.other.get() {
+            c.text(&format!("{o} da açık. Discord onun üzerinden gidiyor olabilir; Geçit'i denemek için onu kapat."), &f.small_center, rect(24.0, 520.0, W - 24.0, 560.0), TEXT);
+        }
         let extra = match (cfg.everything, self.found.borrow().len(), cfg.extra.len()) {
             (true, 0, _) => "Henüz başka engelli siteye rastlanmadı".to_string(),
             (true, n, _) => format!("{n} engelli adres otomatik bulundu"),
@@ -489,14 +582,16 @@ impl App {
         for (i, d) in list.iter().enumerate() {
             let y = top + i as f32 * ROW - self.scroll.get();
             if y > LIST_BOTTOM || y + ROW < top { continue; }
-            c.text(d, &f.body, rect(22.0, y + 6.0, if self.seg.get() < 2 { W - 96.0 } else { W - 22.0 }, y + 28.0), TEXT);
-            if self.seg.get() == 2 { continue; }
+            c.text(d, &f.body, rect(22.0, y + 6.0, W - 96.0, y + 28.0), TEXT);
             let r = rect(W - 90.0, y + 2.0, W - 20.0, y + ROW - 2.0);
             if self.hot(Hit::Remove(i)) { c.fill_round(r, 6.0, CARD); }
-            c.text("Kaldır", &f.button, r, if self.hot(Hit::Remove(i)) { TEXT } else { MUTED });
+            c.text(if self.seg.get() == 2 { "Dokunma" } else { "Kaldır" }, &f.button, r, if self.hot(Hit::Remove(i)) { TEXT } else { MUTED });
             self.ring(c, Hit::Remove(i), rect(r.left + 3.0, r.top + 3.0, r.right - 3.0, r.bottom - 3.0), 6.0);
         }
         unsafe { c.t.PopAxisAlignedClip() };
+        self.scrollbar(c, top);
+    }
+    fn scrollbar(&self, c: &Canvas, top: f32) {
         let over = self.max_scroll();
         if over > 0.0 {
             let view = LIST_BOTTOM - top;
@@ -504,6 +599,29 @@ impl App {
             let y = top + (view - len) * self.scroll.get() / over;
             c.fill_round(rect(W - 10.0, y, W - 7.0, y + len), 1.5, MUTED);
         }
+    }
+
+    /// Geçitten geçen son bağlantılar.
+    fn draw_activity(&self, c: &Canvas) {
+        let f = &self.fonts;
+        c.text("Etkinlik", &f.heading, rect(20.0, 20.0, W - 20.0, 50.0), TEXT);
+        c.text("Geçitten geçen son adresler. Geçit kapanınca silinir.", &f.small, rect(22.0, 54.0, W - 22.0, 74.0), MUTED);
+        let (list, top) = (self.events.borrow(), self.list_top());
+        if list.is_empty() {
+            let s = if self.phase() == Phase::On { "Henüz bağlantı yok. Engelli bir site ya da uygulama açınca burada görünür." } else { "Geçit kapalı." };
+            return c.text(s, &f.small, rect(22.0, top + 4.0, W - 22.0, top + 44.0), MUTED);
+        }
+        unsafe { c.t.PushAxisAlignedClip(&rect(0.0, top - 4.0, W, LIST_BOTTOM + 2.0), D2D1_ANTIALIAS_MODE_ALIASED) };
+        for (i, e) in list.iter().enumerate() {
+            let y = top + i as f32 * ROW - self.scroll.get();
+            if y > LIST_BOTTOM || y + ROW < top { continue; }
+            let name = if e.count > 1 { format!("{}  ×{}", e.host, e.count) } else { e.host.clone() };
+            c.text(&name, &f.body, rect(22.0, y + 6.0, W - 124.0, y + 28.0), TEXT);
+            let (s, col) = match e.result { Ok(crate::tls::Strategy::Direct) => ("Doğrudan", MUTED), Ok(_) => ("Açıldı", ON), Err(m) => (m, BAD) };
+            c.text(s, &f.body, rect(W - 118.0, y + 6.0, W - 14.0, y + 28.0), col);
+        }
+        unsafe { c.t.PopAxisAlignedClip() };
+        self.scrollbar(c, top);
     }
 
     fn draw_test(&self, c: &Canvas) -> Result<()> {
@@ -537,7 +655,7 @@ impl App {
                 line(204.0, "Operatör DNS'i", match r.dns { Some(true) => "Engelliyor", Some(false) => "Temiz", None => "Belirlenemedi" }, TEXT);
                 line(228.0, "Doğrudan", match r.direct { Some(Attempt::Open) => "Açılıyor", Some(Attempt::Cut) => "Kesiliyor", Some(Attempt::Unreachable) => "Yanıt yok", None => "Denenmedi" }, TEXT);
                 if r.blocked() && !self.cfg.borrow().matcher().matches(&r.host) { self.button(c, Hit::AddTested, rect(36.0, 256.0, 176.0, 286.0), "Listeye ekle"); }
-                else { line(252.0, "Geçitten", r.gate.map_or("Açılamadı", |_| "Açılıyor"), TEXT); }
+                else { line(252.0, "Geçitten", match (r.gate, r.apps) { (None, _) => "Açılamadı", (_, true) => "Tarayıcı ve uygulamalar", _ => "Yalnızca tarayıcı" }, TEXT); }
             }
         }
         c.text("Gecikme", &f.strong, rect(20.0, 322.0, 200.0, 344.0), TEXT);
@@ -559,10 +677,10 @@ impl App {
         let f = &self.fonts;
         c.text("Ayarlar", &f.heading, rect(20.0, 20.0, W - 20.0, 50.0), TEXT);
         c.fill_round(rect(20.0, 62.0, W - 20.0, 130.0), 12.0, CARD);
-        c.text("Windows ile başlat", &f.strong, rect(36.0, 74.0, 290.0, 96.0), TEXT);
-        c.text("Açılışta sessizce çalışır, izin sormaz", &f.small, rect(36.0, 97.0, 296.0, 118.0), MUTED);
-        c.toggle(W - 78.0, 84.0, self.anim[3].get(), self.hot(Hit::Autostart));
-        self.ring(c, Hit::Autostart, rect(W - 78.0, 84.0, W - 36.0, 108.0), 12.0);
+        c.text("7/24 açık kalsın", &f.strong, rect(36.0, 74.0, 264.0, 96.0), TEXT);
+        let on = self.autostart.get();
+        c.text(if on { "Kurulu. Kapanırsa kendiliğinden açılır" } else { "Windows ile başlar, hep açık kalır" }, &f.small, rect(36.0, 97.0, 264.0, 118.0), if on { ON } else { MUTED });
+        self.button(c, Hit::Autostart, rect(W - 112.0, 78.0, W - 36.0, 114.0), if on { "Kaldır" } else { "Kur" });
 
         c.text("Şifreli DNS", &f.strong, rect(20.0, 154.0, W - 20.0, 176.0), TEXT);
         self.segments(c, &[(Hit::Provider(0), crate::doh::PROVIDERS[0]), (Hit::Provider(1), crate::doh::PROVIDERS[1])], self.cfg.borrow().provider, 184.0);
@@ -572,6 +690,8 @@ impl App {
         c.text("Onar düğmesi geçidin Windows'a yazdığı her şeyi silip temiz biçimde yeniden kurar.", &f.small, rect(22.0, 300.0, W - 22.0, 340.0), MUTED);
         self.button(c, Hit::Repair, rect(20.0, 348.0, 184.0, 386.0), "Onar");
         self.button(c, Hit::Log, rect(196.0, 348.0, W - 20.0, 386.0), "Günlüğü aç");
+        self.button(c, Hit::Newer, rect(20.0, 446.0, 184.0, 484.0), if self.link.newer.lock().unwrap().is_some() { "Yeni sürümü indir" } else { "Güncelleme denetle" });
+        self.button(c, Hit::Uninstall, rect(196.0, 446.0, W - 20.0, 484.0), "Geçit'i kaldır");
         if let Some(n) = self.note.borrow().as_ref() { c.text(n, &f.small, rect(22.0, 398.0, W - 22.0, 436.0), TEXT); }
         c.text("Geçit internet adresini (IP) gizlemez ve trafiği başka bir sunucudan geçirmez. Bu yüzden VPN'in aksine hızını düşürmez.", &f.small, rect(22.0, 500.0, W - 22.0, 556.0), MUTED);
         c.text(concat!("Sürüm ", env!("CARGO_PKG_VERSION")), &f.small, rect(22.0, 562.0, W - 22.0, 582.0), MUTED);
@@ -579,7 +699,7 @@ impl App {
 
     fn stats(&self) -> Option<(usize, u64)> { self.link.shared.lock().unwrap().as_ref().map(|s| (s.active(), s.bytes.load(Ordering::Relaxed))) }
     fn sites(&self) -> Vec<String> { match self.seg.get() { 0 => self.cfg.borrow().extra.clone(), 1 => self.cfg.borrow().exclude.clone(), _ => self.found.borrow().clone() } }
-    fn list_top(&self) -> f32 { if self.seg.get() < 2 { 202.0 } else { 152.0 } }
+    fn list_top(&self) -> f32 { if self.page.get() == Page::Activity { 86.0 } else if self.seg.get() < 2 { 202.0 } else { 152.0 } }
     fn go(&self, p: Page) {
         self.page.set(p);
         self.note.replace(None);
@@ -652,7 +772,11 @@ impl App {
     /// Pencere görünürken saniyede bir sayaçları tazeler.
     fn poll(&self) {
         let found = self.link.shared.lock().unwrap().as_ref().map(|s| s.detector.found()).unwrap_or_default();
-        self.found.replace(found);
+        let skip = self.cfg.borrow().exclude.clone();
+        self.found.replace(found.into_iter().filter(|h| !skip.contains(h)).collect());
+        self.events.replace(self.link.shared.lock().unwrap().as_ref().map(|s| s.events()).unwrap_or_default());
+        self.scroll.set(self.scroll.get().min(self.max_scroll()));
+        if self.polls.replace(self.polls.get().wrapping_add(1)) % 5 == 0 { self.other.set(win::other_tool()); }
         self.redraw();
     }
     /// Tepsideyken çizim belleği tutulmaz ve sayaç durur.
@@ -664,14 +788,14 @@ impl App {
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
-    fn show(&self) { unsafe { SetTimer(Some(self.hwnd), STATS, 1000, None); let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL); let _ = SetForegroundWindow(self.hwnd); } self.wake(); }
+    fn show(&self) { unsafe { self.polls.set(0); SetTimer(Some(self.hwnd), STATS, 1000, None); let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL); let _ = SetForegroundWindow(self.hwnd); } self.wake(); }
     fn tray_menu(&self) {
         unsafe {
             let Ok(m) = CreatePopupMenu() else { return };
             let _ = AppendMenuW(m, MF_STRING, 1, w!("Pencereyi aç"));
             let _ = AppendMenuW(m, MF_STRING, 2, if self.phase() == Phase::On { w!("Geçidi kapat") } else { w!("Geçidi aç") });
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(m, MF_STRING, 3, w!("Çık"));
+            let _ = AppendMenuW(m, MF_STRING, 3, if self.autostart.get() { w!("Çık (7/24 kurulu, 1 dakikada geri açılır)") } else { w!("Çık") });
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
             let _ = SetForegroundWindow(self.hwnd); // dışarı tıklayınca menü kapansın
@@ -694,7 +818,9 @@ impl App {
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_TIMER if wp.0 == STATS => self.poll(),
             WM_TIMER => self.tick(),
-            WM_STATE => { self.tray(NIM_MODIFY, None); self.wake(); }
+            WM_STATE => {
+                if let Some(n) = self.link.notice.lock().unwrap().take() && self.page.get() == Page::Settings { self.note.replace(Some(n)); }
+                self.tray(NIM_MODIFY, None); self.wake(); }
             WM_MOUSEMOVE => {
                 let h = self.hit(lp);
                 if self.hover.replace(h) != h { self.redraw(); }
@@ -849,7 +975,7 @@ fn run_inner(system: bool, hidden: bool) -> Result<()> {
         SendMessageW(edit, 0x1501 /* EM_SETCUEBANNER */, Some(WPARAM(1)), Some(LPARAM(w!("ornek.com").0 as isize)));
         SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(250)), None);
 
-        let link = Arc::new(Link { state: Mutex::new(State { phase: Phase::Off, error: None, discord: Health::Idle, roblox: Health::Idle }), test: Mutex::default(), shared: Mutex::default(), hwnd: AtomicIsize::new(hwnd.0 as isize), generation: AtomicU64::new(0) });
+        let link = Arc::new(Link { notice: Mutex::default(), newer: Mutex::default(), state: Mutex::new(State { phase: Phase::Off, error: None, discord: Health::Idle, roblox: Health::Idle }), test: Mutex::default(), shared: Mutex::default(), hwnd: AtomicIsize::new(hwnd.0 as isize), generation: AtomicU64::new(0) });
         let (tx, rx) = channel();
         let l2 = link.clone();
         let worker = std::thread::spawn(move || worker(rx, l2, system));
@@ -858,8 +984,8 @@ fn run_inner(system: bool, hidden: bool) -> Result<()> {
         let mut anim_on = BOOL(1);
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut anim_on).cast()), Default::default());
         let app = Box::new(App {
-            hwnd, edit, dpi: Cell::new(dpi as f32), system, link, tx, worker: RefCell::new(Some(worker)), cfg: RefCell::new(cfg), cfg_path,
-            page: Cell::new(Page::Gate), seg: Cell::new(0), found: RefCell::default(),
+            hwnd, edit, dpi: Cell::new(dpi as f32), link, tx, worker: RefCell::new(Some(worker)), cfg: RefCell::new(cfg), cfg_path,
+            page: Cell::new(Page::Gate), seg: Cell::new(0), found: RefCell::default(), events: RefCell::default(), other: Cell::new(None), polls: Cell::new(0),
             autostart: Cell::new(system && win::autostart_enabled()), note: RefCell::new(None), scroll: Cell::new(0.0),
             hover: Cell::new(None), focus: Cell::new(None), pressed: Cell::new(None), anim: Default::default(), last_tick: Cell::new(Instant::now()), spin: Cell::new(0.0), animate: anim_on.as_bool(),
             d2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?, target: RefCell::new(None), fonts: fonts()?,
@@ -923,5 +1049,14 @@ pub fn guard(pid: u32) {
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
         }
         win::cleanup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn compares_versions_as_numbers() {
+        assert!(super::is_newer("v1.10.0", "1.9.2"));
+        for t in ["v1.1.0", "v1.0.9", "bozuk", ""] { assert!(!super::is_newer(t, "1.1.0"), "{t}"); }
     }
 }
