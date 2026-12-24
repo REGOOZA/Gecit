@@ -8,9 +8,12 @@ jobs:
   derle:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: cargo test --lib --locked
       - run: cargo build --release --bins --locked
+      - name: Ek dosya gerektirmediğini doğrula
+        shell: pwsh
+        run: if (Select-String -Path target/release/Gecit.exe -Pattern "VCRUNTIME140|api-ms-win-crt" -Quiet) { throw "exe Visual C++ calisma zamani istiyor" }
       - name: Sürümü oluştur
         shell: pwsh
         env:
